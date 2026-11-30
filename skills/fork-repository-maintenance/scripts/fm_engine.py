@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from time import sleep
 
 from fm_core import (Failure, Provider, Store, ancestor, atomic_json, branch, branch_name_conflict, canonical,
                      check_git, digest, git, keys, names_available, new_id, no_links, now,
@@ -94,6 +95,9 @@ def validate_plan(plan):
     except (ValueError, TypeError) as error:
         raise Failure('invalid plan timestamps', 2) from error
     require(isinstance(plan['protected'], dict) and isinstance(plan['entries'], list), 'invalid plan records', 2)
+    if plan['kind'] == 'preserve':
+        require(plan['snapshot_scope'] in ('a', 'b', 'both') and type(plan['include_tags']) is bool,
+                'invalid snapshot selection', 2)
     for name, sha in plan['protected'].items():
         branch(name); oid(sha)
     seen = set()
@@ -116,6 +120,9 @@ def validate_plan(plan):
         elif plan['kind'] == 'preserve':
             keys(entry, ('side', 'ref', 'oid', 'bundle_ref'), ('side', 'ref', 'oid', 'bundle_ref'))
             require(entry['side'] in ('a', 'b') and entry['ref'].startswith(('refs/heads/', 'refs/tags/')), 'invalid snapshot namespace', 2)
+            require(plan['snapshot_scope'] in ('both', entry['side']), 'snapshot entry outside the selected sides', 2)
+            require(plan['include_tags'] or not entry['ref'].startswith('refs/tags/'),
+                    'snapshot entry outside the selected tag scope', 2)
             require(git(None, 'check-ref-format', entry['ref'], check=False).returncode == 0, 'invalid snapshot reference', 2)
             require(entry['bundle_ref'] == 'refs/fm-archive/' + entry['side'] + '/' + entry['ref'][5:], 'invalid archive reference', 2)
             require(entry['bundle_ref'] not in seen, 'duplicate snapshot reference', 2); seen.add(entry['bundle_ref'])
@@ -134,9 +141,10 @@ def validate_plan(plan):
         require(name not in seen and plan['base'] in seen and seen, 'invalid personal default/base')
         keys(plan['bootstrap'], ('name', 'oid'), ('name', 'oid'))
         branch(plan['bootstrap']['name']); oid(plan['bootstrap']['oid'])
+        require(name != plan['bootstrap']['name'], 'personal name collides with native bootstrap branch')
         if plan['bootstrap']['name'] in seen:
             require(plan['base'] == plan['bootstrap']['name'], 'default base must use selected upstream default')
-        names_available([*seen, name])
+        names_available([*seen, plan['bootstrap']['name'], name])
         require(all(e['action'] != 'skip' for e in plan['entries']), 'fork cannot skip selected branches', 2)
     if plan['kind'] == 'sync':
         require(plan['new_branches'] in ('existing-only', 'include-new'), 'invalid new-branch policy', 2)
@@ -158,8 +166,6 @@ def validate_plan(plan):
             require(plan['picks'], 'cherry-pick requires explicit commits', 2)
     if plan['kind'] == 'preserve':
         require(isinstance(plan['archive_root'], str) and plan['archive_root'], 'invalid archive root', 2)
-        require(plan['snapshot_scope'] in ('a', 'b', 'both') and type(plan['include_tags']) is bool,
-                'invalid snapshot selection', 2)
         require(plan['entries'], 'snapshot selection is empty', 2)
         names_available([e['bundle_ref'] for e in plan['entries']])
     if plan['kind'] == 'restore':
@@ -210,8 +216,9 @@ def plan_fork(args, store):
     if b:
         require(not registered_destination(store, provider, b['id']),
                 'destination already registered; use its profile or an explicit migration')
+        provider.verify_parent(a, b)
+        require(b['default'] == a['default'], 'reused repository default differs from upstream; explicit migration required')
     ah = provider.heads('a'); bh = provider.heads('b') if b else {}
-    if b: provider.verify_parent(a, b)
     requested = select(ah, args.scope, args.branch)
     base = a['default'] if a['default'] in requested else args.default_base
     require(base in requested, 'choose --default-base from the selected source branches')
@@ -219,7 +226,7 @@ def plan_fork(args, store):
     name = branch(args.default_name)
     require(name not in bh and name not in requested, 'personal default name already exists or is a source')
     require(name != a['default'], 'personal name collides with native bootstrap branch')
-    names_available([*bh, *requested, name])
+    names_available([*bh, *requested, a['default'], name])
     checkout = safe_output(args.checkout, [store.root, *workspace_roots(), *([provider.source, provider.destination] if provider.kind == 'local' else [])])
     require(not checkout.exists(), 'checkout path must not exist')
     if b:
@@ -559,7 +566,8 @@ def preflight_source(store, plan, profile, op):
     require(provider.actor() == plan['actor'], 'authenticated account changed')
     a = provider.metadata('a'); b = provider.metadata('b', missing=True)
     require(a['id'] == plan['a_id'], 'source identity changed')
-    ah = provider.heads('a'); bh = provider.heads('b') if b else {}
+    waiting_for_bootstrap = (plan['kind'] == 'fork' and provider.kind == 'github'
+                             and op and op['created_b_id'] and op['stage'] == 'fork-created')
     if plan['kind'] == 'fork' and store.path('profiles', plan['profile_id']).exists():
         registered = store.profile(plan['profile_id'])
         require(op and registered['fork_operation'] == plan['id'], 'registered fork cannot be reinitialized')
@@ -567,8 +575,38 @@ def preflight_source(store, plan, profile, op):
         expected_id = (op or {}).get('created_b_id') or plan['b_id']
         require(b['id'] == expected_id, 'destination identity changed or creation outcome unknown', 5)
         provider.verify_parent(a, b)
+    elif waiting_for_bootstrap:
+        raise Failure('created fork is not accessible yet; resume after GitHub finishes forking', 5)
     elif plan['b_id'] is not None or (op and op['created_b_id']):
         raise Failure('previous destination is no longer accessible')
+    ah = provider.heads('a')
+    try:
+        bh = provider.heads('b') if b else {}
+    except Failure as error:
+        if not waiting_for_bootstrap:
+            raise
+        raise Failure('created fork refs are unavailable; resume after GitHub finishes forking', 5) from error
+    if plan['kind'] == 'fork':
+        boot = plan['bootstrap']
+        require(a['default'] == boot['name'], 'upstream default changed')
+        require(ah.get(boot['name']) == boot['oid'], 'bootstrap source changed')
+        if waiting_for_bootstrap:
+            require(boot['name'] in bh, 'native bootstrap ref is not ready; resume after GitHub finishes forking', 5)
+            require(bh[boot['name']] == boot['oid'], 'native bootstrap ref differs from the approved SHA')
+        if b:
+            allowed = {e['name']: {e['before'], e['after']} for e in plan['entries']}
+            personal = plan['default_name']
+            personal_ref = 'refs/heads/' + personal
+            baseline = next(e['after'] for e in plan['entries'] if e['name'] == plan['base'])
+            if op and op['created_b_id']:
+                allowed.setdefault(boot['name'], set()).add(boot['oid'])
+            if op and (personal_ref in op['intents'] or personal_ref in op['receipts']):
+                allowed[personal] = {baseline}
+            default_confirmed = op and op['receipts'].get(personal_ref) == baseline
+            require(b['default'] == boot['name'] or (b['default'] == personal and default_confirmed),
+                    'destination default changed or requires explicit migration')
+            require(all(sha in allowed.get(name, ()) for name, sha in bh.items()),
+                    'unexpected branch in initializing fork')
     if profile:
         require(b and b['default'] == profile['personal_default'], 'personal default setting drifted')
         for name, expected in plan['protected'].items():
@@ -589,14 +627,6 @@ def preflight_source(store, plan, profile, op):
         # A newly created native Fork may already contain exactly the bootstrap SHA.
         native = plan['kind'] == 'fork' and op and op['created_b_id'] and current == entry['after']
         require(current == entry['before'] or ((after_write or native) and current == entry['after']), 'destination entry differs from approved plan')
-    if plan['kind'] == 'fork':
-        require(provider.metadata('a')['default'] == plan['bootstrap']['name'], 'upstream default changed')
-        require(ah.get(plan['bootstrap']['name']) == plan['bootstrap']['oid'], 'bootstrap source changed')
-        for name, sha in bh.items():
-            allowed = {e['name']: e['after'] for e in plan['entries']}
-            allowed[plan['bootstrap']['name']] = plan['bootstrap']['oid']
-            allowed[plan['default_name']] = next(e['after'] for e in plan['entries'] if e['name'] == plan['base'])
-            require(name in allowed and (sha == allowed[name] or sha == next((e['before'] for e in plan['entries'] if e['name'] == name), None)), 'unexpected branch in initializing fork')
     return provider
 
 
@@ -645,6 +675,17 @@ def apply_fork(store, plan, op, cache):
             boot = plan['bootstrap']
             publish_with_receipt(store, op, cache, provider, boot['name'], boot['oid'], None)
             provider.set_default(boot['name'])
+        else:
+            # GitHub's accepted creation may precede availability of the
+            # native bootstrap ref. Only retry observations, never creation.
+            for attempt in range(3):
+                try:
+                    preflight_source(store, plan, None, op)
+                    break
+                except Failure as error:
+                    if error.code != 5 or attempt == 2:
+                        raise
+                    sleep(1)
     if op['created_b_id']:
         require(b['id'] == op['created_b_id'], 'created fork identity changed')
     else:
@@ -662,6 +703,7 @@ def apply_fork(store, plan, op, cache):
     current_default = provider.metadata('b')['default']
     require(current_default in (plan['bootstrap']['name'], plan['default_name']), 'concurrent default setting change')
     if current_default != plan['default_name']:
+        require(provider.actor() == plan['actor'], 'authenticated account changed before setting default')
         provider.set_default(plan['default_name'])
     op['stage'] = 'default-verified'; save_operation(store, op)
     if plan['bootstrap']['name'] not in plan['requested']:
@@ -669,6 +711,7 @@ def apply_fork(store, plan, op, cache):
         if boot['name'] in bh:
             require(op['created_b_id'] and bh[boot['name']] == boot['oid'], 'bootstrap is not an unchanged owned branch')
             require(provider.metadata('b')['default'] == plan['default_name'], 'bootstrap is still default')
+            require(provider.actor() == plan['actor'], 'authenticated account changed before bootstrap cleanup')
             git(cache, 'update-ref', 'refs/fm-anchor/' + op['id'] + '/bootstrap', boot['oid'])
             git(cache, 'push', '--porcelain', '--force-with-lease=refs/heads/' + boot['name'] + ':' + boot['oid'],
                 provider.transport('b'), ':refs/heads/' + boot['name'])
@@ -750,6 +793,21 @@ def apply_preserve(store, plan, profile, op, cache):
             'project_complete': False, 'exclusions': manifest['exclusions'], 'remote_verified': False}
 
 
+def restore_mappings(manifest):
+    return [(entry['bundle_ref'], entry['ref'] if entry['side'] == 'b' else entry['bundle_ref'], entry['oid'])
+            for entry in manifest['entries']]
+
+
+def verify_restored_checkout(target, manifest):
+    for _, destination, expected in restore_mappings(manifest):
+        observed = git(target, 'show-ref', '--verify', '--hash', destination, check=False)
+        require(observed.returncode == 0 and observed.stdout.strip() == expected,
+                'restored reference is missing or changed: ' + destination)
+    head = git(target, 'symbolic-ref', 'HEAD', check=False)
+    require(head.returncode == 0 and head.stdout.strip() == 'refs/heads/' + manifest['profile']['personal_default'],
+            'restored default branch changed')
+
+
 def apply_restore(store, plan, op):
     manifest = snapshot_manifest(plan['snapshot']['path'])
     require(digest(manifest) == plan['snapshot']['manifest_digest'], 'snapshot manifest changed')
@@ -758,9 +816,7 @@ def apply_restore(store, plan, op):
     if provider.kind == 'local': safe_output(target, [provider.source, provider.destination])
     if target.exists():
         require(read_json(target / '.git/fm-operation.json') == {'operation_id': op['id']}, 'restore destination not owned by operation')
-        for entry in manifest['entries']:
-            if entry['side'] == 'b':
-                require(git(target, 'rev-parse', entry['ref']).stdout.strip() == entry['oid'], 'restored reference changed')
+        verify_restored_checkout(target, manifest)
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         staging = no_links(target.parent / ('.' + target.name + '-' + op['id']))
@@ -769,13 +825,11 @@ def apply_restore(store, plan, op):
         git(None, 'init', str(staging))
         disable_filters(staging)
         bundle = Path(plan['snapshot']['path']) / 'history.bundle'
-        mappings = [(e['bundle_ref'], e['ref'] if e['side'] == 'b' else 'refs/fm-archive/a/' + e['ref'][5:]) for e in manifest['entries']]
-        git(staging, 'fetch', '--no-tags', str(bundle), *(src + ':' + dst for src, dst in mappings))
+        git(staging, 'fetch', '--no-tags', str(bundle), *(src + ':' + dst for src, dst, _ in restore_mappings(manifest)))
         git(staging, 'fsck', '--full', '--strict')
-        for entry, (_, destination) in zip(manifest['entries'], mappings):
-            require(git(staging, 'rev-parse', destination).stdout.strip() == entry['oid'], 'restored object identity mismatch')
         personal = manifest['profile']['personal_default']
         git(staging, 'symbolic-ref', 'HEAD', 'refs/heads/' + personal)
+        verify_restored_checkout(staging, manifest)
         git(staging, 'reset', '--mixed', 'HEAD')
         git(staging, 'checkout-index', '--all')
         git(staging, 'remote', 'add', 'origin', provider.transport('b'))
@@ -789,6 +843,30 @@ def apply_restore(store, plan, op):
             'remote_verified': False, 'remote_default_status': 'unverified', 'exclusions': manifest['exclusions']}
 
 
+def validate_integration_operation(op, abort):
+    if abort:
+        require(op is not None, 'integration operation missing')
+        require(op['status'] != 'completed' and not op['intents'] and not op['receipts'],
+                'cannot abort a completed integration or a pending publication; reconcile with resume')
+    elif op:
+        require(op['status'] != 'aborted', 'operation was aborted; create a new plan')
+
+
+def abort_integration(store, plan, op):
+    candidate = Path(op['candidate']) if op['candidate'] else None
+    if candidate and op['status'] != 'aborted':
+        markers = {
+            'merge': ('MERGE_HEAD',),
+            'rebase': ('rebase-merge', 'rebase-apply'),
+            'cherry-pick': ('CHERRY_PICK_HEAD', 'sequencer'),
+        }
+        if any((candidate / '.git' / marker).exists() for marker in markers[plan['strategy']]):
+            git(candidate, plan['strategy'], '--abort')
+    op['status'] = 'aborted'
+    save_operation(store, op)
+    return {'status': 'aborted', 'candidate': op['candidate'], 'remote_verified': False}
+
+
 def apply_integrate(store, plan, profile, op, cache, *, continuing=False, abort=False):
     provider = provider_of(plan)
     bh = provider.heads('b')
@@ -799,6 +877,8 @@ def apply_integrate(store, plan, profile, op, cache, *, continuing=False, abort=
         require(op['receipts'] and all(bh.get(ref.removeprefix('refs/heads/')) == sha for ref, sha in op['receipts'].items()), 'completed integration remote changed')
         return {'status': 'completed', 'operation_id': op['id'], 'receipts': op['receipts'], 'remote_verified': True}
     preflight_integrate(store, plan, profile, op, cache)
+    if abort:
+        return abort_integration(store, plan, op)
     require(bh.get(plan['source_name']) == plan['source_oid'] == profile['sources'][plan['source_name']]['last_verified_remote_oid'], 'integration source changed')
     remaining = list(plan['picks'])
     if plan['strategy'] == 'cherry-pick':
@@ -810,7 +890,7 @@ def apply_integrate(store, plan, profile, op, cache, *, continuing=False, abort=
             if any(line == '- ' + sha for line in comparison):
                 continue
             remaining.append(sha)
-        if not remaining and not abort:
+        if not remaining:
             op['receipts']['refs/heads/' + plan['target']] = bh[plan['target']]
             op['status'] = 'completed'; op['stage'] = 'already-applied'; save_operation(store, op)
             return {'status': 'completed', 'reason': 'all patches already applied', 'operation_id': op['id'], 'remote_verified': True}
@@ -830,15 +910,6 @@ def apply_integrate(store, plan, profile, op, cache, *, continuing=False, abort=
         git(candidate, 'switch', '-c', internal_branch)
         atomic_json(candidate / '.git/fm-operation.json', {'operation_id': op['id']})
     require(read_json(candidate / '.git/fm-operation.json') == {'operation_id': op['id']}, 'candidate ownership mismatch')
-    active = {'merge': (candidate / '.git/MERGE_HEAD').exists(),
-              'rebase': (candidate / '.git/rebase-merge').exists() or (candidate / '.git/rebase-apply').exists(),
-              'cherry-pick': (candidate / '.git/CHERRY_PICK_HEAD').exists() or (candidate / '.git/sequencer').exists()}
-    if abort:
-        if active.get(plan['strategy']):
-            git(candidate, plan['strategy'], '--abort')
-        op['status'] = 'aborted'; save_operation(store, op)
-        return {'status': 'aborted', 'candidate': str(candidate), 'remote_verified': False}
-    require(op['status'] != 'aborted', 'operation was aborted; create a new plan')
     if op['stage'] == 'validated':
         op['stage'] = 'integration-started'; save_operation(store, op)
         if plan['strategy'] == 'merge':
@@ -932,6 +1003,9 @@ def apply(args, store, *, continuing=False, abort=False):
     provider = provider_of(plan)
     Store(store.root, provider)
     op = operation_load(store, plan)
+    require(not abort or plan['kind'] == 'integrate', 'abort only cancels an isolated integration candidate; remote writes are never automatically undone')
+    if plan['kind'] == 'integrate':
+        validate_integration_operation(op, abort)
     profile = None
     if plan['kind'] not in ('fork', 'restore'):
         profile = profile_for_apply(store, plan, op)
@@ -949,6 +1023,7 @@ def apply(args, store, *, continuing=False, abort=False):
         if provider.kind == 'local': safe_output(target, [provider.source, provider.destination])
         if target.exists():
             require(op and read_json(target / '.git/fm-operation.json') == {'operation_id': plan['id']}, 'restore target already exists')
+            verify_restored_checkout(target, manifest)
     else:
         require(provider.actor() == plan['actor'], 'authenticated account changed')
         online(profile, provider)
@@ -959,14 +1034,16 @@ def apply(args, store, *, continuing=False, abort=False):
         target = safe_output(plan['checkout'], [store.root, *workspace_roots(), *([provider.source, provider.destination] if provider.kind == 'local' else [])])
         if target.exists():
             require(op and read_json(target / '.git/fm-operation.json') == {'operation_id': plan['id']}, 'checkout already exists')
-    require(not abort or plan['kind'] == 'integrate', 'abort only cancels an isolated integration candidate; remote writes are never automatically undone')
     with store.lock(plan['profile_id']):
         # The same validation runs again after lock acquisition; wrappers cannot bypass it.
+        op = operation_load(store, plan)
         if profile: profile = profile_for_apply(store, plan, op)
         if plan['kind'] in ('fork', 'sync'): preflight_source(store, plan, profile, op)
-        op = operation_load(store, plan) or new_operation(plan, profile)
         if plan['kind'] == 'preserve': validate_archive_root(plan['archive_root'], store, provider)
-        if plan['kind'] == 'integrate': preflight_integrate(store, plan, profile, op, cache)
+        if plan['kind'] == 'integrate':
+            validate_integration_operation(op, abort)
+            preflight_integrate(store, plan, profile, op, cache)
+        op = op or new_operation(plan, profile)
         save_operation(store, op)
         try:
             if plan['kind'] == 'sync': return apply_sync(store, plan, profile, op, cache)

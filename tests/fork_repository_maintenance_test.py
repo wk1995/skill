@@ -136,6 +136,99 @@ class ForkTests(unittest.TestCase):
         self.initialize('all', ())
         self.assertEqual(set(self.heads()), {'refs/heads/main', 'refs/heads/release/5', 'refs/heads/develop', 'refs/heads/personal-main'})
 
+    def test_reused_fork_checks_default_and_foreign_personal_ref_before_writing(self):
+        self.git(None, 'clone', '--bare', str(self.a), str(self.b))
+        self.advance('release/5')
+        plan = self.plan_fork('all', ())
+        self.git(self.b, 'symbolic-ref', 'HEAD', 'refs/heads/develop')
+        before = self.heads(), self.state_digest()
+        self.assertIn('destination default changed', self.apply(plan, ok=False)['error'])
+        self.cli('fork', '--provider', 'local', '--source', self.a, '--destination', self.b,
+                 '--scope', 'all', '--default-name', 'personal-main', '--checkout', self.checkout,
+                 '--dry-run', '--refresh', ok=False)
+        self.assertEqual((self.heads(), self.state_digest()), before)
+
+        self.git(self.b, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        self.git(self.b, 'update-ref', 'refs/heads/personal-main', self.initial)
+        before = self.heads(), self.state_digest()
+        self.assertIn('unexpected branch', self.apply(plan, ok=False)['error'])
+        self.assertEqual((self.heads(), self.state_digest()), before)
+        self.assertFalse(self.checkout.exists())
+
+        self.git(self.b, 'update-ref', '-d', 'refs/heads/personal-main')
+        self.assertEqual(self.apply(plan)['status'], 'completed')
+        before = self.heads(), self.state_digest()
+        self.assertEqual(self.cli('resume', '--operation', plan['id'],
+                                  '--approve-plan', plan['digest'])['status'], 'completed')
+        self.assertEqual((self.heads(), self.state_digest()), before)
+
+    def test_fork_rejects_bootstrap_alias_outside_selected_scope(self):
+        for name in ('MAIN', 'main/personal'):
+            with self.subTest(name=name):
+                self.cli('fork', '--provider', 'local', '--source', self.a, '--destination', self.b,
+                         '--scope', 'single', '--branch', 'release/5', '--default-base', 'release/5',
+                         '--default-name', name, '--checkout', self.checkout, '--dry-run', '--refresh', ok=False)
+                self.assertFalse(self.state.exists())
+        plan = self.plan_fork('single', ('release/5',), base='release/5')
+        before = self.state_digest()
+        for name in ('main', 'MAIN', 'main/personal'):
+            with self.subTest(name=name):
+                plan['default_name'] = name
+                plan['digest'] = core.digest({key: value for key, value in plan.items() if key != 'digest'})
+                self.apply(plan, ok=False)
+                self.assertEqual(self.state_digest(), before)
+                self.assertFalse(self.b.exists())
+                self.assertFalse(self.checkout.exists())
+
+    def test_github_fork_waits_for_bootstrap_before_publishing_and_resumes_once(self):
+        def metadata(_provider, side, missing=False):
+            if side == 'a':
+                return {'id': '1', 'default': 'main'}
+            if not self.b.exists() and missing:
+                return None
+            return {'id': '2', 'parent': '1',
+                    'default': self.git(self.b, 'symbolic-ref', '--short', 'HEAD').strip()}
+
+        def create(_actor):
+            self.git(None, 'init', '--bare', '--initial-branch=main', str(self.b))
+            return {'id': '2', 'default': 'main'}
+
+        def set_default(_provider, name):
+            self.git(self.b, 'symbolic-ref', 'HEAD', 'refs/heads/' + name)
+
+        args = entrypoint.parser().parse_args([
+            'fork', '--source', 'acme/source', '--destination', 'user/fork', '--scope', 'single',
+            '--branch', 'release/5', '--default-base', 'release/5', '--default-name', 'personal-main',
+            '--checkout', str(self.checkout), '--dry-run', '--refresh',
+        ])
+        with (patch.dict(os.environ, self.env, clear=True),
+              patch.object(core.Provider, 'metadata', metadata),
+              patch.object(core.Provider, 'transport', lambda _, side: str(self.a if side == 'a' else self.b)),
+              patch.object(core.Provider, 'actor', return_value='user'),
+              patch.object(core.Provider, 'create', side_effect=create) as create_fork,
+              patch.object(core.Provider, 'set_default', set_default),
+              patch.object(engine, 'sleep', create=True) as sleep):
+            store = core.Store(self.state)
+            plan = engine.plan_fork(args, store)['plan']
+            with self.assertRaisesRegex(core.Failure, 'bootstrap ref is not ready') as failure:
+                engine.apply(self.direct_args(plan), store)
+            self.assertEqual(failure.exception.code, 5)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(self.heads(), {})
+            self.assertFalse(self.checkout.exists())
+            self.assertFalse(store.path('profiles', plan['profile_id']).exists())
+            self.assertEqual(engine.operation_load(store, plan)['stage'], 'fork-created')
+
+            self.git(self.a, 'push', str(self.b), 'main:main')
+            resume = entrypoint.parser().parse_args(['resume', '--operation', plan['id'],
+                                                     '--approve-plan', plan['digest']])
+            self.assertEqual(engine.apply(resume, store, continuing=True)['status'], 'completed')
+            before = self.heads()
+            self.assertEqual(set(before), {'refs/heads/release/5', 'refs/heads/personal-main'})
+            self.assertEqual(engine.apply(resume, store, continuing=True)['status'], 'completed')
+            self.assertEqual(self.heads(), before)
+            create_fork.assert_called_once()
+
     def test_adoption_reports_history_and_preserves_existing_fork(self):
         self.git(None, 'clone', '--bare', str(self.a), str(self.b))
         upstream_main = self.advance('main')
@@ -477,6 +570,33 @@ class ForkTests(unittest.TestCase):
         self.cli('restore','--snapshot',snapshot,'--destination-path',target,'--dry-run',ok=False)
         self.assertFalse(target.exists())
 
+    def test_repeated_restore_checks_both_sides_and_default_without_changing_the_result(self):
+        self.initialize()
+        _, snapshot = self.preserve()
+        manifest = core.read_json(snapshot / 'manifest.json')
+        archived_main = next(entry['bundle_ref'] for entry in manifest['entries']
+                             if entry['side'] == 'a' and entry['ref'] == 'refs/heads/main')
+        target = self.root / 'restored'
+        plan = self.cli('restore', '--snapshot', snapshot, '--destination-path', target, '--dry-run')['plan']
+        self.assertEqual(self.apply(plan)['status'], 'completed')
+        resume = ['resume', '--operation', plan['id'], '--approve-plan', plan['digest']]
+        before = self.state_digest()
+        self.assertEqual(self.cli(*resume)['status'], 'completed')
+        self.assertEqual(self.state_digest(), before)
+        for ref in (archived_main, 'refs/heads/main'):
+            with self.subTest(ref=ref):
+                self.git(target, 'update-ref', '-d', ref)
+                self.assertIn('restored reference', self.cli(*resume, ok=False)['error'])
+                self.assertIn('restored reference', self.apply(plan, ok=False)['error'])
+                self.assertNotEqual(self.git(target, 'show-ref', '--verify', ref, check=False).returncode, 0)
+                self.assertEqual(self.state_digest(), before)
+                self.git(target, 'update-ref', ref, self.initial)
+        self.git(target, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        self.assertIn('restored default', self.cli(*resume, ok=False)['error'])
+        self.assertIn('restored default', self.apply(plan, ok=False)['error'])
+        self.assertEqual(self.git(target, 'symbolic-ref', 'HEAD').strip(), 'refs/heads/main')
+        self.assertEqual(self.state_digest(), before)
+
     def test_restore_existing_destination_and_nested_snapshot_rejected(self):
         self.initialize(); _,snapshot=self.preserve()
         target=self.root/'existing'; target.mkdir(); (target/'keep').write_text('keep')
@@ -577,9 +697,35 @@ class ForkTests(unittest.TestCase):
         with patch.dict(os.environ,self.env,clear=True),patch.object(engine,'publish_ref',side_effect=lose_receipt):
             with self.assertRaises(core.Failure): engine.apply(args,core.Store(self.state),continuing=True)
         published=self.heads()
+        abort = ['abort', '--operation', plan['id'], '--approve-plan', plan['digest']]
+        before = self.state_digest()
+        self.assertIn('pending publication', self.cli(*abort, ok=False)['error'])
+        self.assertEqual(self.state_digest(), before)
         with patch.dict(os.environ,self.env,clear=True),patch.object(engine,'publish_ref',side_effect=AssertionError('must reconcile')):
             result=engine.apply(args,core.Store(self.state),continuing=True)
         self.assertEqual(result['status'],'completed'); self.assertEqual(published,self.heads())
+        before = self.state_digest()
+        self.assertIn('completed integration', self.cli(*abort, ok=False)['error'])
+        self.assertEqual(self.state_digest(), before)
+        self.assertEqual(published, self.heads())
+
+    def test_abort_before_candidate_is_created_does_not_start_integration(self):
+        self.initialize()
+        self.advance()
+        self.apply(self.sync_plan())
+        plan = self.integration_plan()
+        store = core.Store(self.state)
+        with patch.dict(os.environ, self.env, clear=True):
+            engine.save_operation(store, engine.new_operation(plan, store.profile(self.profile_id)))
+        abort = ['abort', '--operation', plan['id'], '--approve-plan', plan['digest']]
+        heads = self.heads()
+        self.assertEqual(self.cli(*abort)['status'], 'aborted')
+        after = self.state_digest()
+        self.assertEqual(self.cli(*abort)['status'], 'aborted')
+        self.cli('resume', '--operation', plan['id'], '--approve-plan', plan['digest'], ok=False)
+        self.assertFalse((self.state / 'candidates').exists())
+        self.assertEqual(self.state_digest(), after)
+        self.assertEqual(self.heads(), heads)
 
     def test_resume_before_git_integration_starts_and_aborted_patch_cannot_complete(self):
         self.initialize(); picked=self.advance(); self.apply(self.sync_plan())
@@ -620,6 +766,36 @@ class ForkTests(unittest.TestCase):
         plan['archive_root']=str(self.a/'overlap')
         plan['digest']=core.digest({k:v for k,v in plan.items() if k!='digest'})
         before=self.state_digest(); self.apply(plan,ok=False); self.assertEqual(before,self.state_digest())
+
+    def test_preserve_rejects_entries_outside_explicit_scope_on_apply_and_resume(self):
+        self.initialize()
+        self.git(self.work, 'tag', 'upstream-tag')
+        self.git(self.work, 'push', 'origin', 'refs/tags/upstream-tag')
+        plan = self.cli('preserve', '--profile', self.profile_id, '--include-tags',
+                        '--dry-run', '--refresh')['plan']
+        store = core.Store(self.state)
+        heads = self.heads(), self.heads(self.a)
+        for changes, message in (({'include_tags': False}, 'selected tag scope'),
+                                 ({'snapshot_scope': 'a'}, 'selected sides'),
+                                 ({'snapshot_scope': 'b'}, 'selected sides')):
+            with self.subTest(changes=changes):
+                wrong = dict(plan, **changes)
+                wrong['digest'] = core.digest({key: value for key, value in wrong.items() if key != 'digest'})
+                before = self.state_digest()
+                self.assertIn(message, self.apply(wrong, ok=False)['error'])
+                self.assertEqual(self.state_digest(), before)
+                with patch.dict(os.environ, self.env, clear=True):
+                    engine.save_operation(store, engine.new_operation(wrong, store.profile(self.profile_id)))
+                before = self.state_digest()
+                error = self.cli('resume', '--operation', wrong['id'], '--approve-plan', wrong['digest'], ok=False)
+                self.assertIn(message, error['error'])
+                self.assertEqual(self.state_digest(), before)
+                store.path('operations', wrong['id']).unlink()
+                self.assertFalse((self.state / 'snapshots').exists())
+                self.assertEqual((self.heads(), self.heads(self.a)), heads)
+        self.assertEqual(self.apply(plan)['status'], 'completed')
+        self.assertEqual(self.cli('resume', '--operation', plan['id'],
+                                  '--approve-plan', plan['digest'])['status'], 'completed')
 
     def test_missing_git_and_gh_stop_explicitly(self):
         env=dict(self.env,PATH=str(self.root/'no-tools'))

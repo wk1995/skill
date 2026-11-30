@@ -107,6 +107,7 @@ process may have no final JSON: use the journal, never assume no writes occurred
 GitHub API fixtures are tested; real fork creation/default-setting/protection
 interactions remain unverified. Initializing a reused repository is deliberately
 limited to an explicitly selected compatible head set without extra branches.
+Its current default must still match the upstream default at initialization.
 An unknown asynchronous creation outcome is never resolved by another create
 request. Inspect the named destination and retain the original operation.
 

@@ -98,3 +98,24 @@ Official semantics checked on 2026-11-05: [GitHub fork parameters and asynchrono
 creation](https://docs.github.com/en/rest/repos/forks?apiVersion=2026-03-10#create-a-fork),
 [API version selection](https://docs.github.com/en/rest/about-the-rest-api/api-versions),
 and the [Git/GitHub references in the design](2026-11-05-fork-repository-maintenance-technical-design.md#14-官方依据与待验证范围).
+
+## PR #4 review follow-up
+
+The following regressions were observed on PR head
+`8bb4c562366653a91c25fd185f947f46bed0bd5f`, against base
+`330bca8e4246d3e9afa2819a7f04ebe0a09665e0`. The
+[review comment](https://github.com/wk1995/skill/pull/4#issuecomment-7267772397)
+records the original findings. Test names refer to the behavioral suite linked
+above. All accounts and repositories used when exercising the GitHub adapter
+are controlled substitutes.
+
+| Invariant | Entry point and validation before writes | Regression scenarios |
+| --- | --- | --- |
+| Validate the default and native bootstrap before publishing | `fork --dry-run` and direct apply check namespace collisions, live default and planned heads before preparing or writing; GitHub apply/resume validate the owned fork ID and native bootstrap before branch sends | `reused_fork_checks_default_and_foreign_personal_ref_before_writing` preserves all refs on default drift or a foreign same-SHA ref and verifies successful resume too. `fork_rejects_bootstrap_alias_outside_selected_scope` checks case and namespace collisions in the planner and direct apply. `github_fork_waits_for_bootstrap_before_publishing_and_resumes_once` covers an accepted request with no source refs yet, resumed publication and repeated verification with one creation call. |
+| Archive only the declared scope | Preserve planning, direct apply and resume validate every entry against the saved sides and tag flag before any lock, journal or archive write | `preserve_rejects_entries_outside_explicit_scope_on_apply_and_resume` checks excluded tags and either excluded side, then applies and resumes a valid plan. |
+| Verify restored data before claiming a repeated restore succeeded | Restore apply and resume check owned output, both sides' exact references and local HEAD before recording success | `repeated_restore_checks_both_sides_and_default_without_changing_the_result` checks missing A/B refs and default drift, and verifies unchanged outputs and journal on rejection. `snapshot_restores_offline_after_original_repositories_removed` covers successful offline and repeated restore. |
+| Only abandon an unpublished candidate | Integration abort validates the operation's stage and send intent before touching the journal or candidate | `integration_lost_receipt_reconciles_without_republish` checks rejection after an uncertain send and after proven publication. `abort_before_candidate_is_created_does_not_start_integration` checks rejection of a subsequent resume, no checkout creation and idempotent abort. `conflict_abort_leaves_personal_and_source_untouched` exercises the active-candidate path. |
+
+The review report provides the replacement commit, clean-tree gate result and
+artefact evidence for that committed tree. Live GitHub writes and native Linux
+filesystem behavior remain outside the macOS fixture coverage.
