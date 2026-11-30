@@ -189,7 +189,8 @@ class ForkTests(unittest.TestCase):
             return {'id': '2', 'parent': '1',
                     'default': self.git(self.b, 'symbolic-ref', '--short', 'HEAD').strip()}
 
-        def create(_actor):
+        def create(_actor, *, initial_branch):
+            self.assertEqual(initial_branch, 'main')
             self.git(None, 'init', '--bare', '--initial-branch=main', str(self.b))
             return {'id': '2', 'default': 'main'}
 
@@ -228,6 +229,22 @@ class ForkTests(unittest.TestCase):
             self.assertEqual(engine.apply(resume, store, continuing=True)['status'], 'completed')
             self.assertEqual(self.heads(), before)
             create_fork.assert_called_once()
+
+    def test_owned_local_fork_resumes_when_initial_bootstrap_send_fails(self):
+        plan = self.plan_fork('single', ('release/5',), base='release/5')
+        with (patch.dict(os.environ, self.env, clear=True),
+              patch.object(engine, 'publish_ref', side_effect=core.Failure('interrupted first send', 5))):
+            with self.assertRaisesRegex(core.Failure, 'interrupted first send'):
+                engine.apply(self.direct_args(plan), core.Store(self.state))
+        self.assertEqual(self.git(self.b, 'symbolic-ref', 'HEAD').strip(), 'refs/heads/main')
+        self.assertEqual(self.heads(), {})
+        self.assertFalse(self.checkout.exists())
+        resume = ['resume', '--operation', plan['id'], '--approve-plan', plan['digest']]
+        self.assertEqual(self.cli(*resume)['status'], 'completed')
+        before = self.heads(), self.state_digest()
+        self.assertEqual(set(before[0]), {'refs/heads/release/5', 'refs/heads/personal-main'})
+        self.assertEqual(self.cli(*resume)['status'], 'completed')
+        self.assertEqual((self.heads(), self.state_digest()), before)
 
     def test_adoption_reports_history_and_preserves_existing_fork(self):
         self.git(None, 'clone', '--bare', str(self.a), str(self.b))
@@ -392,6 +409,35 @@ class ForkTests(unittest.TestCase):
         self.apply(self.sync_plan('selected', ('release/5',)))
         self.assertEqual(self.heads()['refs/heads/main'], self.initial)
         self.assertEqual(self.heads()['refs/heads/release/5'], updated)
+
+    def test_sync_checks_new_namespace_collisions_before_any_update(self):
+        self.initialize()
+        updated = self.advance()
+        plan = self.sync_plan('selected', ('main', 'release/5'), 'include-new')
+        store = core.Store(self.state)
+        for conflicting_name in ('release', 'Release/5'):
+            with self.subTest(conflicting_name=conflicting_name):
+                ref = 'refs/heads/' + conflicting_name
+                self.git(self.b, 'update-ref', ref, self.initial)
+                before = self.heads(), self.state_digest()
+                self.assertIn('collision' if conflicting_name == 'release' else 'alias',
+                              self.apply(plan, ok=False)['error'])
+                self.assertEqual((self.heads(), self.state_digest()), before)
+                self.git(self.b, 'update-ref', '-d', ref)
+
+        self.git(self.b, 'update-ref', 'refs/heads/release', self.initial)
+        with patch.dict(os.environ, self.env, clear=True):
+            engine.save_operation(store, engine.new_operation(plan, store.profile(self.profile_id)))
+        resume = ['resume', '--operation', plan['id'], '--approve-plan', plan['digest']]
+        before = self.heads(), self.state_digest()
+        self.assertIn('collision', self.cli(*resume, ok=False)['error'])
+        self.assertEqual((self.heads(), self.state_digest()), before)
+        self.git(self.b, 'update-ref', '-d', 'refs/heads/release')
+        self.assertEqual(self.cli(*resume)['status'], 'completed')
+        before = self.heads(), self.state_digest()
+        self.assertEqual(self.cli(*resume)['status'], 'completed')
+        self.assertEqual((self.heads(), self.state_digest()), before)
+        self.assertEqual(self.heads()['refs/heads/main'], updated)
 
     def test_new_source_with_personal_name_blocks_even_when_sha_equal(self):
         self.initialize()
@@ -650,6 +696,21 @@ class ForkTests(unittest.TestCase):
         self.assertEqual(self.heads()['refs/heads/personal-main'],old)
         self.assertEqual(self.git(self.b,'symbolic-ref','HEAD').strip(),'refs/heads/personal-main')
         self.assertEqual(self.git(self.b,'merge-base','--is-ancestor',source,self.heads()['refs/heads/personal/v6']), '')
+
+    def test_integration_rechecks_result_namespace_after_validation(self):
+        self.initialize()
+        self.advance()
+        self.apply(self.sync_plan())
+        before = self.heads()
+        command = [GIT, '-C', str(self.b), 'update-ref', 'refs/heads/personal', self.initial]
+        validation = [[PYTHON, '-c', f'import subprocess; subprocess.run({command!r}, check=True)']]
+        plan = self.integration_plan('rebase', validation, base_oid=self.initial, result_branch='personal/next')
+        self.assertIn('branch namespace collision', self.apply(plan, ok=False)['error'])
+        operation = core.read_json(self.state / 'operations' / (plan['id'] + '.json'))
+        self.assertEqual(operation['intents'], [])
+        self.assertEqual(operation['receipts'], {})
+        self.assertTrue(Path(operation['candidate']).is_dir())
+        self.assertEqual(self.heads(), dict(before, **{'refs/heads/personal': self.initial}))
 
     def test_validation_failure_never_updates_personal_target(self):
         self.initialize(); self.advance(); self.apply(self.sync_plan())

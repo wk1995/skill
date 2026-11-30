@@ -119,3 +119,18 @@ are controlled substitutes.
 The review report provides the replacement commit, clean-tree gate result and
 artefact evidence for that committed tree. Live GitHub writes and native Linux
 filesystem behavior remain outside the macOS fixture coverage.
+
+Round two on `c04779cdf87d8c522f50306e8ae89115d5cfabf7` found a namespace
+conflict that could still leave a partial source update or an integration send
+intent. The [second review comment](https://github.com/wk1995/skill/pull/4#issuecomment-7267932640)
+records the reproductions. `sync_checks_new_namespace_collisions_before_any_update`
+checks direct apply and resume against a late ref prefix or case alias before
+the first update, then verifies successful and repeated resume.
+`integration_rechecks_result_namespace_after_validation` introduces a conflicting
+ref while validation runs and verifies that the candidate and remote refs survive
+without a publication intent. The same name rule already applies to reuse during
+Fork initialization and reports conflicts in `plan-adopt`.
+In the related initialization path,
+`owned_local_fork_resumes_when_initial_bootstrap_send_fails` confirms that
+the local provider records the approved default at creation and resumes an
+interrupted bootstrap send without creating a second repository.

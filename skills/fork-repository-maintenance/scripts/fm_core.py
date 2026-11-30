@@ -332,11 +332,14 @@ class Provider:
         output = git(None, 'ls-remote', '--tags', '--refs', self.transport(side)).stdout
         return {ref: oid(sha) for sha, ref in (line.split('\t', 1) for line in output.splitlines())}
 
-    def create(self, expected_actor):
+    def create(self, expected_actor, *, initial_branch=None):
         require(self.actor() == expected_actor, 'authenticated account changed')
         if self.kind == 'local':
             require(not Path(self.destination).exists(), 'destination already exists')
-            git(None, 'init', '--bare', self.destination)
+            args = ['init', '--bare']
+            if initial_branch is not None:
+                args.append('--initial-branch=' + branch(initial_branch))
+            git(None, *args, self.destination)
         else:
             owner, name = self.destination.split('/')
             body = {'name': name, 'default_branch_only': True}

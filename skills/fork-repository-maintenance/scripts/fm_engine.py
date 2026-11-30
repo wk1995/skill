@@ -336,6 +336,10 @@ def plan_adopt(args, store):
     return dict(report, branches=branches)
 
 
+def validate_sync_names(heads, entries):
+    names_available([*heads, *(entry['name'] for entry in entries if entry['action'] != 'skip')])
+
+
 def plan_sync(args, store):
     profile, provider = context(store, args.profile)
     validate_plan_output(args, store, provider)
@@ -359,7 +363,7 @@ def plan_sync(args, store):
             require(before is None, 'unregistered existing branch cannot be adopted: ' + name)
             action = 'create'
         plan['entries'].append({'name': name, 'before': before, 'after': ah[name], 'action': action})
-    names_available([*bh, *(e['name'] for e in plan['entries'] if e['action'] != 'skip')])
+    validate_sync_names(bh, plan['entries'])
     prepare(plan, args, store)
     return finish_plan(plan, args, store)
 
@@ -607,6 +611,8 @@ def preflight_source(store, plan, profile, op):
                     'destination default changed or requires explicit migration')
             require(all(sha in allowed.get(name, ()) for name, sha in bh.items()),
                     'unexpected branch in initializing fork')
+    else:
+        validate_sync_names(bh, plan['entries'])
     if profile:
         require(b and b['default'] == profile['personal_default'], 'personal default setting drifted')
         for name, expected in plan['protected'].items():
@@ -638,8 +644,11 @@ def apply_sync(store, plan, profile, op, cache):
         try:
             # Recheck protected names immediately before each independent publication.
             require(provider.metadata('b')['default'] == profile['personal_default'], 'default setting changed')
+            heads = provider.heads('b')
+            conflicts = conflicting_branch_names(entry['name'], heads)
+            require(not conflicts, 'destination branch name conflicts with: ' + ', '.join(conflicts))
             for name, sha in plan['protected'].items():
-                require(provider.heads('b').get(name) == sha, 'personal branch changed concurrently')
+                require(heads.get(name) == sha, 'personal branch changed concurrently')
             publish_with_receipt(store, op, cache, provider, entry['name'], entry['after'], entry['before'])
         except Failure as error:
             failures.append({'name': entry['name'], 'error': str(error), 'code': error.code})
@@ -669,13 +678,9 @@ def apply_fork(store, plan, op, cache):
         require(not op['created_b_id'], 'created fork is missing or inaccessible', 5)
         require(op['stage'] != 'fork-requested', 'creation outcome unknown; reconcile instead of repeating POST', 5)
         op['stage'] = 'fork-requested'; save_operation(store, op)
-        b = provider.create(plan['actor'])
+        b = provider.create(plan['actor'], initial_branch=plan['bootstrap']['name'])
         op['created_b_id'] = b['id']; op['stage'] = 'fork-created'; save_operation(store, op)
-        if provider.kind == 'local':
-            boot = plan['bootstrap']
-            publish_with_receipt(store, op, cache, provider, boot['name'], boot['oid'], None)
-            provider.set_default(boot['name'])
-        else:
+        if provider.kind == 'github':
             # GitHub's accepted creation may precede availability of the
             # native bootstrap ref. Only retry observations, never creation.
             for attempt in range(3):
@@ -691,6 +696,9 @@ def apply_fork(store, plan, op, cache):
     else:
         require(plan['b_id'] == b['id'], 'unknown fork creation result', 5)
     provider.verify_parent(provider.metadata('a'), provider.metadata('b'))
+    if provider.kind == 'local' and op['created_b_id'] and op['stage'] == 'fork-created':
+        boot = plan['bootstrap']
+        publish_with_receipt(store, op, cache, provider, boot['name'], boot['oid'], None)
     for entry in plan['entries']:
         current = provider.heads('b').get(entry['name'])
         if current == entry['after'] and op['created_b_id']:
@@ -945,8 +953,8 @@ def apply_integrate(store, plan, profile, op, cache, *, continuing=False, abort=
     require(not git(candidate, 'status', '--porcelain').stdout, 'validation changed candidate worktree')
     require(git(candidate, 'rev-parse', 'HEAD').stdout.strip() == desired, 'validation changed candidate commit')
     expected = plan['protected'][plan['target']] if plan['result_branch'] == plan['target'] else None
-    require(provider.heads('b').get(plan['source_name']) == plan['source_oid']
-            and provider.metadata('b')['default'] == profile['personal_default'], 'source/default changed during validation')
+    require(provider.metadata('b')['default'] == profile['personal_default'], 'default changed during validation')
+    preflight_integrate(store, plan, profile, op, cache)
     # Publish only from the controlled object store, never from a checkout whose
     # configuration may have been changed by an approved validation command.
     git(cache, 'fetch', '--no-tags', '--refmap=', str(candidate), desired + ':refs/fm-candidate/' + op['id'])
