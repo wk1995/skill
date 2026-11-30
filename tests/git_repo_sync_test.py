@@ -336,6 +336,32 @@ class RepoSyncCliTests(unittest.TestCase):
         self.assertEqual((fx.b / "saved.txt").read_text(), "ignored work\n")
         self.assertEqual(json.loads(fx.tool(fx.b, "sync", "--apply", "--json").stdout)["actions"], [])
 
+    def test_sync_does_not_treat_whitespace_sensitive_patches_as_equivalent(self) -> None:
+        fx = self.fx
+        fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        fx.git_run(fx.b, "switch", "--track", "origin/topic")
+        fx.write(fx.b, "f.txt", "print('a b')\n")
+        fx.git_run(fx.b, "add", "f.txt")
+        local = fx.commit(fx.b, "local")
+        fx.switch(fx.b, "main")
+        fx.switch(fx.a, "topic")
+        fx.write(fx.a, "f.txt", "print('ab')\n")
+        fx.git_run(fx.a, "add", "f.txt")
+        fx.commit(fx.a, "upstream")
+        fx.push(fx.a, "topic")
+
+        blocked = fx.tool(fx.b, "sync", "--apply", "--reset-rewritten")
+        fx.assert_exit(blocked, 2)
+        self.assertEqual(fx.sha(fx.b, "refs/heads/topic"), local)
+        self.assertEqual(fx.git_run(fx.b, "for-each-ref", module.ARCHIVE_PREFIX).stdout, "")
+        fx.switch(fx.b, "topic")
+        rebased = fx.tool(fx.b, "sync", "--apply", "--rebase-current")
+        fx.assert_exit(rebased, 2)
+        self.assertIn("conflicted and was aborted", rebased.stdout)
+        self.assertEqual(fx.sha(fx.b, "HEAD"), local)
+        self.assertEqual((fx.b / "f.txt").read_text(), "print('a b')\n")
+
     def test_restore_rejects_archive_with_inconsistent_tip(self) -> None:
         fx = self.fx
         old = fx.sha(fx.b, "HEAD")
@@ -938,6 +964,39 @@ class RepoSyncCliTests(unittest.TestCase):
         self.assertNotIn("worktree detached", result.stdout)
         branches = self.fx.git_run(self.fx.b, "branch", "--format=%(refname:short)").stdout.split()
         self.assertNotIn("held", branches)
+
+    def test_locked_worktree_is_held_even_when_its_directory_is_unavailable(self) -> None:
+        fx = self.fx
+        local = fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        path = fx.root / "portable"
+        unavailable = fx.root / "unmounted"
+        fx.git_run(fx.b, "worktree", "add", "--lock", "--track", "-b", "topic", str(path), "origin/topic")
+        path.rename(unavailable)
+        fx.write(fx.a, "ahead.txt", "advance\n")
+        fx.git_run(fx.a, "add", "ahead.txt")
+        tip = fx.commit(fx.a, "advance")
+        fx.git_run(fx.a, "push", "origin", "main", "main:refs/heads/topic")
+        synced = fx.tool_json(fx.b, "sync", "--apply")
+        action = next(item for item in synced["actions"] if item["branch"] == "topic")
+        self.assertEqual(action["status"], "skipped")
+        self.assertEqual(fx.sha(fx.b, "refs/heads/topic"), local)
+        prune_args = ("--target", "all", "--branch", "topic", "--apply")
+        refused = fx.tool(fx.b, "prune", *prune_args, "--json")
+        fx.assert_exit(refused, 2)
+        payload = json.loads(refused.stdout)
+        self.assertEqual(payload["deleted"], [])
+        self.assertEqual(len(payload["skipped"]), 2)
+        self.assertIn("locked worktree", str(payload["skipped"]))
+        self.assertEqual(fx.remote_heads()["topic"], tip)
+        self.assertEqual(fx.git_run(fx.b, "for-each-ref", module.ARCHIVE_PREFIX).stdout, "")
+
+        unavailable.rename(path)
+        fx.git_run(fx.b, "worktree", "unlock", str(path))
+        deleted = fx.tool_json(fx.b, "prune", *prune_args)
+        self.assertEqual([item["target"] for item in deleted["deleted"]], ["local", "remote"])
+        self.assertEqual(fx.sha(path, "HEAD"), local)
+        self.assertEqual(fx.tool_json(fx.b, "prune", "--target", "all", "--apply")["deleted"], [])
 
     def prepare_worktrees(self, names: list[str]) -> dict[str, Path]:
         """One merged branch per name, each checked out in its own worktree."""
@@ -1744,6 +1803,26 @@ class RepoSyncUnitTests(unittest.TestCase):
         self.assertIn(
             "topic", self.fx.git_run(self.fx.b, "branch", "--format=%(refname:short)").stdout
         )
+
+    def test_restore_does_not_overwrite_branch_created_after_validation(self) -> None:
+        fx = self.fx
+        old = fx.sha(fx.b, "HEAD")
+        new = fx.create_remote_branch("topic", file="topic.txt", content="keep\n")
+        fx.fetch(fx.b)
+        archive = f"{module.ARCHIVE_PREFIX}/topic/{old}"
+        fx.git_run(fx.b, "update-ref", archive, old)
+        original_run = module.Git.run
+
+        def create_target_before_restore(git, *args, **kwargs):
+            if args[0] == "update-ref" and "refs/heads/recovered" in args:
+                fx.git_run(fx.b, "update-ref", "refs/heads/recovered", new)
+            return original_run(git, *args, **kwargs)
+
+        with mock.patch.object(module.Git, "run", create_target_before_restore):
+            status = module.main(["restore", "--repo", str(fx.b), archive, "--branch", "recovered"])
+        self.assertEqual(status, 1)
+        self.assertEqual(fx.sha(fx.b, "refs/heads/recovered"), new)
+        self.assertEqual(fx.sha(fx.b, archive), old)
 
 
 if __name__ == "__main__":

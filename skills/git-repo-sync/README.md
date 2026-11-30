@@ -104,7 +104,8 @@ branch back, because detaching never touches them. Only local deletion detaches
 anything, so `--target remote` leaves the checkout exactly as it was. A worktree
 whose directory was removed is a stale record: it holds no branch back and there
 is nothing to detach, so `git worktree prune` clears it separately.
-If a branch is checked out in multiple worktrees, it stays in place.
+A branch in a locked worktree stays in place even when its device is unmounted.
+A branch checked out in multiple worktrees also stays in place.
 
 With several checkouts, decide which ones may be released instead of taking all
 of them: `--keep-worktree <branch-or-path>` protects one that would otherwise be
@@ -123,7 +124,8 @@ remote, including PRs to another repository.
 
 Audit and dry runs fetch branch heads only into remote-tracking refs. Automatic
 sync preserves ignored files in the current checkout and holds local-only
-merge commits for manual handling.
+merge commits for manual handling. Resetting a rewritten branch requires both
+patch equivalence and a merge that leaves the upstream tree unchanged.
 
 ### Requirements
 

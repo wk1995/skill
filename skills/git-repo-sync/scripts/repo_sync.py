@@ -335,7 +335,6 @@ def _worktree_record(current: dict[str, str]) -> dict[str, Any]:
         "detached": "detached" in current,
         "bare": "bare" in current,
         "locked": "locked" in current,
-        "prunable": "prunable" in current,
     }
 
 
@@ -428,6 +427,8 @@ def worktree_states(git: Git) -> list[dict[str, Any]]:
 def worktree_hold_reason(worktree: dict[str, Any], stashes: int) -> str | None:
     """Why a branch checked out in a worktree must be kept, if it must."""
     path = worktree.get("path")
+    if worktree.get("locked"):
+        return f"checked out in locked worktree at {path}"
     dirty = worktree.get("dirty") or {}
     tracked = int(dirty.get("tracked") or 0)
     if tracked:
@@ -439,8 +440,6 @@ def worktree_hold_reason(worktree: dict[str, Any], stashes: int) -> str | None:
 
 def worktree_removal_blocker(git: Git, checkout: dict[str, Any]) -> str | None:
     path = checkout["path"]
-    if checkout.get("locked"):
-        return f"worktree at {path} is locked"
     if not Path(path).is_dir():
         return f"worktree at {path} has no directory to remove"
     if (checkout.get("dirty") or {}).get("untracked"):
@@ -983,7 +982,11 @@ def build_snapshot(
                         status = "diverged"
                         unique = ctx.patches(upstream_sha, sha)
                         local_merges = has_local_merges(git, upstream_sha, sha)
-                        if unique == 0 and not local_merges:
+                        if (
+                            unique == 0
+                            and not local_merges
+                            and MergeChecker(git, upstream_sha).classify(sha) == "noop"
+                        ):
                             status = "rewritten-upstream"
             else:
                 status = "foreign-upstream"
@@ -1510,8 +1513,10 @@ def apply_sync_actions(repo: Repository, actions: list[dict[str, Any]]) -> None:
                 raise GitError("a repository operation started after planning")
             current = current_branch(git)
             in_current = action["method"] != "update-ref"
-            holders = [item for item in registered
-                       if item["branch"] == branch and Path(item["path"]).is_dir()]
+            holders = [
+                item for item in registered
+                if item["branch"] == branch and (item["locked"] or Path(item["path"]).is_dir())
+            ]
             if in_current:
                 if current != branch or any(not same_path(item["path"], git.cwd) for item in holders):
                     raise GitError("the checked-out branch changed after planning")
@@ -1540,7 +1545,8 @@ def apply_sync_actions(repo: Repository, actions: list[dict[str, Any]]) -> None:
                     raise GitError(f"rebase would risk overwriting ignored file {ignored!r}")
                 action["archive_ref"] = archive_tip(git, branch, action["from"])
                 rebase = git.run(
-                    "rebase", "--no-autostash", "--no-update-refs", "--no-fork-point",
+                    "rebase", "--merge", "--no-autostash", "--no-update-refs",
+                    "--no-fork-point", "--reapply-cherry-picks",
                     action["to"],
                     check=False,
                     extra_env={
@@ -1823,13 +1829,15 @@ def validate_prune_checkout(
         raise GitError(f"branch {name} is current or a repository operation started after planning")
     holders = [
         item for item in registered
-        if item["branch"] == name and Path(item["path"]).is_dir()
+        if item["branch"] == name and (item["locked"] or Path(item["path"]).is_dir())
     ]
     if not holders and not remove:
         return
     if len(holders) != 1 or not expected or not same_path(holders[0]["path"], expected):
         raise GitError(f"worktrees for branch {name} changed after planning")
     holder = holders[0]
+    if holder["locked"]:
+        raise GitError(f"checked out in locked worktree at {holder['path']}")
     checkout = Git(Path(holder["path"]))
     common_dir = ("rev-parse", "--path-format=absolute", "--git-common-dir")
     top = checkout.path("rev-parse", "--show-toplevel")

@@ -6,6 +6,7 @@
 - Identify the current branch by its full ref, hold duplicate checkouts, and revalidate worktree identity and state before mutation. Preserve ignored files and hold the matching remote branch when a requested checkout removal fails.
 - Pin sync actions to the inspected upstream tip, refuse automatic rewrites of local-only merge commits, preserve colliding ignored files, and keep explicit archive recovery instead of performing a hard reset after a failed rebase verification.
 - Verify archives against their encoded tips and create restored refs only if the requested branch is still absent.
+- Hold branches in locked worktrees even when the checkout is temporarily unavailable. Confirm rewrite equivalence with exact merge tree equality, and reapply cherry-picks during rebase so whitespace-sensitive changes are not skipped.
 
 - Delete the matching remote-tracking ref after a successful remote branch deletion, so the clone does not keep a stale ref for a branch removed in the same run.
 - Keep the detected repository default branch protected when `--default-branch` supplies a different merge base; `audit` now reports both as `repo.detected_default_branch` and `repo.default_branch`.

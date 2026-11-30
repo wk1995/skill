@@ -105,9 +105,10 @@ unmerged branch can only be removed when the user names it and passes
   clean checkout is only a checkout, so the branch can be pruned. Only when the
   local branch is deleted is that worktree detached at the archived tip, so it
   never ends up with an unborn HEAD; `--target remote` leaves every checkout as
-  it is. A branch checked out in multiple worktrees is held. A worktree whose
-  directory was removed is a stale record that `git worktree prune` cleans up
-  separately.
+  it is. A branch in a locked worktree stays protected, including when the
+  worktree is on an unmounted device. Branches checked out in multiple worktrees
+  are also held. An unlocked worktree whose directory vanished is a stale
+  record that `git worktree prune` cleans up separately.
 - Checkouts can be chosen one by one, by branch name or by path, when a
   repository has several of them. `--keep-worktree <selector>` keeps a checkout
   that would otherwise be released; `--delete-worktree <selector>` is a
@@ -162,7 +163,7 @@ unmerged branch can only be removed when the user names it and passes
 | `behind` | Local is an ancestor of upstream. | Fast-forward |
 | `ahead` | Local has commits that are not upstream. | Report only; publishing is separate |
 | `diverged` | Both sides have unique commits. | Stop; `--rebase-current` or manual resolution |
-| `rewritten-upstream` | Every local patch exists upstream and there are no local-only merge commits. | `--reset-rewritten` (non-current) or `--rebase-current` |
+| `rewritten-upstream` | Local patches match upstream, merging preserves the upstream tree, and there are no local-only merge commits. | `--reset-rewritten` (non-current) or `--rebase-current` |
 | `upstream-gone` | The configured upstream branch no longer exists. | Archive and prune locally, or re-publish |
 | `upstream-unavailable` | The advertised upstream commit is missing locally. | Retry after fetching the branch |
 | `unpublished` | No upstream is configured. | Report only |
@@ -214,7 +215,7 @@ python3 <skill-dir>/scripts/repo_sync.py sync --apply --reset-rewritten
   Local-only merge commits require a manual rebase. Automatic rebase uses
   Git 2.38+ to disable the configuration that updates other local branches.
 - `--reset-rewritten` moves a non-current branch to upstream only when all its
-  patches are already upstream.
+  patches match and merging into upstream would preserve its exact tree.
 - Dry-run output exits 0 even when it reports blocked branches; inspect the JSON
   `actions` array. `--apply` exits 2 when anything remains blocked or failed.
 
