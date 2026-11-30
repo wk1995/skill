@@ -116,6 +116,10 @@ are repeatable. A selector must match exactly one checkout. Adding
 and before deleting the branch. Modified, untracked, or ignored files,
 locked worktrees, and nested worktrees prevent removal. The corresponding
 remote branch also stays in place under `--target all` when removal fails.
+The removal preview lists blocking paths relative to each checkout, grouped as
+tracked changes, untracked entries, and ignored entries. With `--json`, look for
+`worktree_blocking_paths` on the local plan entry. A branch archive preserves
+its commit history, so handle these files separately before removing a checkout.
 
 Remote deletion requires a single push URL matching the fetch URL. If the
 branch moves after the audit, its lease blocks deletion. With `--check-prs`,

@@ -245,6 +245,12 @@ python3 <skill-dir>/scripts/repo_sync.py prune --target local --keep-worktree re
   selector is refused.
 - `--remove-worktree-dir` removes the named checkout before deleting its branch;
   without it the checkout is kept and only detached.
+- Check merge status, uncommitted changes, and directory removal separately.
+  The removal preview lists blocking tracked changes, untracked entries, and
+  ignored entries relative to the worktree. JSON includes them under
+  `worktree_blocking_paths` on the local plan entry. Branch archives preserve
+  commits only, so include any blocking files in the cleanup plan for the
+  user's decision.
 - `--strict` makes a dry run exit 2 when it has deletion candidates.
 - Exit 2 after `--apply` means an explicitly named branch was skipped or a
   deletion failed. A bulk plan that only skips branches still exits 0; the skip

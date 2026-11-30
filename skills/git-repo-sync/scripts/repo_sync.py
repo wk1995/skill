@@ -371,7 +371,7 @@ def worktrees(git: Git) -> list[dict[str, Any]]:
     return items
 
 
-def dirty_counts(git: Git) -> tuple[int, int]:
+def dirty_paths(git: Git) -> tuple[list[str], list[str]]:
     result = git.run(
         "status",
         "--porcelain=v1",
@@ -380,21 +380,25 @@ def dirty_counts(git: Git) -> tuple[int, int]:
         "--ignore-submodules=none",
     )
     parts = result.stdout.split("\0")
-    tracked = 0
-    untracked = 0
-    index = 0
-    while index < len(parts):
-        entry = parts[index]
-        index += 1
+    tracked: list[str] = []
+    untracked: list[str] = []
+    entries = iter(parts)
+    for entry in entries:
         if not entry:
             continue
         if entry.startswith("??"):
-            untracked += 1
+            untracked.append(entry[3:])
             continue
-        tracked += 1
-        if entry[0] in ("R", "C"):
-            index += 1
+        tracked.append(entry[3:])
+        # With -z Git writes the destination first, followed by the source.
+        if "R" in entry[:2] or "C" in entry[:2]:
+            next(entries, None)
     return tracked, untracked
+
+
+def dirty_counts(git: Git) -> tuple[int, int]:
+    tracked, untracked = dirty_paths(git)
+    return len(tracked), len(untracked)
 
 
 def worktree_dirty(path: str) -> dict[str, int]:
@@ -438,26 +442,37 @@ def worktree_hold_reason(worktree: dict[str, Any], stashes: int) -> str | None:
     return None
 
 
-def worktree_removal_blocker(git: Git, checkout: dict[str, Any]) -> str | None:
+def inspect_worktree_removal(
+    git: Git, checkout: dict[str, Any]
+) -> tuple[str | None, dict[str, list[str]]]:
     path = checkout["path"]
     if not Path(path).is_dir():
-        return f"worktree at {path} has no directory to remove"
-    if (checkout.get("dirty") or {}).get("untracked"):
-        return f"worktree at {path} has untracked files"
-    ignored = Git(Path(path)).out(
+        return f"worktree at {path} has no directory to remove", {}
+    probe = Git(Path(path))
+    tracked, untracked = dirty_paths(probe)
+    ignored = probe.run(
         "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"
-    )
+    ).stdout.split("\0")[:-1]
+    blocking_paths = {
+        category: paths
+        for category, paths in (("tracked", tracked), ("untracked", untracked), ("ignored", ignored))
+        if paths
+    }
+    if tracked:
+        return f"checked out in {path} with {len(tracked)} uncommitted change(s)", blocking_paths
+    if untracked:
+        return f"worktree at {path} has untracked files", blocking_paths
     if ignored:
-        return f"worktree at {path} contains ignored files"
+        return f"worktree at {path} contains ignored files", blocking_paths
     registered = worktrees(git)
     if registered and same_path(path, registered[0]["path"]):
-        return f"worktree at {path} is the main checkout"
+        return f"worktree at {path} is the main checkout", {}
     root = Path(path).resolve()
     for item in registered:
         other = Path(item["path"]).resolve()
         if root in other.parents:
-            return f"worktree at {path} contains another registered worktree"
-    return None
+            return f"worktree at {path} contains another registered worktree", {}
+    return None, {}
 
 
 def worktree_key(path: str) -> str:
@@ -1735,29 +1750,31 @@ def build_prune_plan(
             if record["target"] == "local" and record.get("checked_out")
             else None
         )
+        blocking_paths: dict[str, list[str]] = {}
         if remove_checkout:
             held_worktree = selected_checkout["path"]
             if not selected:
                 blockers.append("branch does not match the prune selection")
-            reason = worktree_removal_blocker(git, selected_checkout)
-            if reason:
+            reason, blocking_paths = inspect_worktree_removal(git, selected_checkout)
+            if reason and reason not in blockers:
                 blockers.append(reason)
-        plan.append(
-            {
-                "target": record["target"],
-                "name": name,
-                "sha": record["sha"],
-                "merged": record["merged"],
-                "merge_state": record["merge_state"],
-                "age_days": record["age_days"],
-                "blockers": blockers,
-                "action": "delete" if not blockers else "skip",
-                "archive_ref": record.get("archive_ref") or archive_ref(name, record["sha"]),
-                "worktree": held_worktree,
-                "checked_out": record["checked_out"],
-                "remove_worktree_dir": remove_checkout,
-            }
-        )
+        item = {
+            "target": record["target"],
+            "name": name,
+            "sha": record["sha"],
+            "merged": record["merged"],
+            "merge_state": record["merge_state"],
+            "age_days": record["age_days"],
+            "blockers": blockers,
+            "action": "delete" if not blockers else "skip",
+            "archive_ref": record.get("archive_ref") or archive_ref(name, record["sha"]),
+            "worktree": held_worktree,
+            "checked_out": record["checked_out"],
+            "remove_worktree_dir": remove_checkout,
+        }
+        if blocking_paths:
+            item["worktree_blocking_paths"] = blocking_paths
+        plan.append(item)
 
     if explicit:
         for name in sorted(explicit - names):
@@ -1850,7 +1867,7 @@ def validate_prune_checkout(
     if reason:
         raise GitError(reason)
     if local and remove:
-        reason = worktree_removal_blocker(git, holder)
+        reason, _ = inspect_worktree_removal(git, holder)
         if reason:
             raise GitError(reason)
 
@@ -2039,6 +2056,9 @@ def render_prune(result: dict[str, Any], plan: list[dict[str, Any]]) -> str:
                 f"  SKIP    {item['target']:<6} {item['name']:<{width}}  "
                 f"{'; '.join(item['blockers'])}{kept}"
             )
+            for category, paths in item.get("worktree_blocking_paths", {}).items():
+                for path in paths:
+                    lines.append(f"    {category}: {json.dumps(path, ensure_ascii=False)}")
     if result.get("deleted"):
         lines.append("")
         lines.append(f"Deleted {len(result['deleted'])} branch(es); restore any of them with:")

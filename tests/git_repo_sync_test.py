@@ -253,7 +253,8 @@ class RepoSyncCliTests(unittest.TestCase):
             payload = json.loads(result.stdout)
             self.assertEqual(payload["deleted"], [])
             self.assertEqual(len(payload["skipped"]), 2)
-            self.assertIn("ignored", str(payload["skipped"]))
+            local = next(item for item in payload["skipped"] if item["target"] == "local")
+            self.assertEqual(local["worktree_blocking_paths"], {"ignored": ["scratch.txt"]})
             self.assertEqual((path / "scratch.txt").read_text(), "ignored user data\n")
             self.assertEqual(fx.sha(path, "HEAD"), tip)
             self.assertEqual(fx.remote_heads()["topic"], tip)
@@ -1145,6 +1146,34 @@ class RepoSyncCliTests(unittest.TestCase):
         self.assertEqual((paths["alpha"] / "notes.txt").read_text(encoding="utf-8"), "keep me\n")
         branches = self.fx.git_run(self.fx.b, "branch", "--format=%(refname:short)").stdout.split()
         self.assertIn("alpha", branches)
+
+    def test_worktree_removal_plan_reports_all_file_categories(self) -> None:
+        path = self.prepare_worktrees(["alpha"])["alpha"]
+        self.fx.git_run(path, "mv", "f.txt", "renamed file.txt")
+        self.fx.write(path, "local notes.txt", "untracked\n")
+        (self.fx.b / ".git/info/exclude").write_text("/build output/\n", encoding="utf-8")
+        (path / "build output").mkdir()
+        self.fx.write(path, "build output/index.js", "ignored\n")
+
+        args = ("--target", "local", "--branch", "alpha", "--delete-worktree", "alpha",
+                "--remove-worktree-dir")
+        payload = self.fx.tool_json(self.fx.b, "prune", *args)
+        item, = payload["plan"]
+        self.assertEqual(item["action"], "skip")
+        expected = {
+            "tracked": ["renamed file.txt"],
+            "untracked": ["local notes.txt"],
+            "ignored": ["build output/"],
+        }
+        self.assertEqual(item["worktree_blocking_paths"], expected)
+
+        preview = self.fx.tool(self.fx.b, "prune", *args)
+        self.fx.assert_exit(preview, 0)
+        for category, paths in expected.items():
+            self.assertIn(f"{category}: {json.dumps(paths[0])}", preview.stdout)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(self.fx.git_run(path, "symbolic-ref", "--short", "HEAD").stdout.strip(), "alpha")
+        self.assertEqual(self.fx.git_run(self.fx.b, "for-each-ref", module.ARCHIVE_PREFIX).stdout, "")
 
     def test_unmatched_worktree_selector_is_refused(self) -> None:
         self.prepare_worktrees(["alpha"])

@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Show tracked changes, untracked entries, and ignored entries that block worktree directory removal in terminal and JSON prune previews.
 - Limit fetches to the selected remote's branch tracking refs. Require one matching fetch and push URL before remote deletion, and bind PR checks to head refs of the selected GitHub repository.
 - Identify the current branch by its full ref, hold duplicate checkouts, and revalidate worktree identity and state before mutation. Preserve ignored files and hold the matching remote branch when a requested checkout removal fails.
 - Pin sync actions to the inspected upstream tip, refuse automatic rewrites of local-only merge commits, preserve colliding ignored files, and keep explicit archive recovery instead of performing a hard reset after a failed rebase verification.
