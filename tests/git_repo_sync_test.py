@@ -188,6 +188,166 @@ class RepoSyncCliTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.fx = Fixture(Path(self.temporary.name))
 
+    def test_fetch_cannot_update_branches_or_prune_tags(self) -> None:
+        fx = self.fx
+        old = fx.sha(fx.b, "HEAD")
+        fx.branch(fx.b, "local-only", old)
+        fx.git_run(fx.b, "tag", "local-tag")
+        new = fx.create_remote_branch("topic", file="topic.txt", content="remote\n")
+        fx.git_run(fx.b, "config", "--add", "remote.origin.fetch",
+                   "+refs/heads/topic:refs/heads/local-only")
+        fx.git_run(fx.b, "config", "fetch.prune", "true")
+        fx.git_run(fx.b, "config", "fetch.pruneTags", "true")
+        for command, flags in (("audit", []), ("sync", []), ("prune", ["--target", "all"])):
+            with self.subTest(command=command):
+                fx.git_run(fx.b, "update-ref", "refs/heads/local-only", old)
+                fx.git_run(fx.b, "tag", "-f", "local-tag", old)
+                fx.tool_json(fx.b, command, *flags)
+                self.assertEqual(fx.sha(fx.b, "refs/heads/local-only"), old)
+                self.assertEqual(fx.sha(fx.b, "refs/tags/local-tag"), old)
+                self.assertEqual(fx.sha(fx.b, "refs/remotes/origin/topic"), new)
+
+    def test_prune_protects_current_branch_when_tag_has_same_name(self) -> None:
+        fx = self.fx
+        tip = fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        fx.git_run(fx.b, "switch", "--track", "origin/topic")
+        fx.git_run(fx.b, "tag", "topic")
+        result = fx.tool(fx.b, "prune", "--target", "all", "--branch", "topic", "--apply", "--json")
+        fx.assert_exit(result, 2)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["deleted"], [])
+        self.assertEqual(len(payload["skipped"]), 2)
+        self.assertEqual(fx.sha(fx.b, "HEAD"), tip)
+        self.assertEqual(fx.remote_heads()["topic"], tip)
+
+    def test_remote_prune_refuses_a_different_or_multiple_push_urls(self) -> None:
+        fx = self.fx
+        tip = fx.create_remote_branch("topic")
+        other = fx.root / "other.git"
+        fx.git_run(fx.root, "clone", "--quiet", "--bare", str(fx.origin), str(other))
+        for urls in ([other], [fx.origin, other]):
+            with self.subTest(urls=urls):
+                fx.git_run(fx.b, "config", "--unset-all", "remote.origin.pushurl", check=False)
+                for url in urls:
+                    fx.git_run(fx.b, "config", "--add", "remote.origin.pushurl", str(url))
+                result = fx.tool(fx.b, "prune", "--target", "all", "--branch", "topic", "--apply")
+                fx.assert_exit(result, 2)
+                self.assertIn("push URL", result.stderr)
+                self.assertEqual(fx.remote_heads()["topic"], tip)
+                self.assertEqual(fx.sha(other, "refs/heads/topic"), tip)
+                self.assertEqual(fx.git_run(fx.b, "for-each-ref", module.ARCHIVE_PREFIX).stdout, "")
+
+    def test_remove_worktree_preserves_ignored_files_and_both_branch_refs(self) -> None:
+        fx = self.fx
+        tip = fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        path = fx.root / "topic-wt"
+        fx.git_run(fx.b, "worktree", "add", "--track", "-b", "topic", str(path), "origin/topic")
+        (fx.b / ".git/info/exclude").write_text("scratch.txt\n", encoding="utf-8")
+        fx.write(path, "scratch.txt", "ignored user data\n")
+        for _ in range(2):
+            result = fx.tool(fx.b, "prune", "--target", "all", "--delete-worktree", "topic",
+                             "--remove-worktree-dir", "--apply", "--json")
+            fx.assert_exit(result, 2)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["deleted"], [])
+            self.assertEqual(len(payload["skipped"]), 2)
+            self.assertIn("ignored", str(payload["skipped"]))
+            self.assertEqual((path / "scratch.txt").read_text(), "ignored user data\n")
+            self.assertEqual(fx.sha(path, "HEAD"), tip)
+            self.assertEqual(fx.remote_heads()["topic"], tip)
+
+    def test_multiple_checkouts_of_same_branch_are_protected(self) -> None:
+        fx = self.fx
+        tip = fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        first, second = fx.root / "first-wt", fx.root / "second-wt"
+        fx.git_run(fx.b, "worktree", "add", "--track", "-b", "topic", str(first), "origin/topic")
+        fx.git_run(fx.b, "worktree", "add", "--force", str(second), "topic")
+        for args in (["--branch", "topic"], ["--delete-worktree", str(second), "--branch", "topic"]):
+            with self.subTest(args=args):
+                result = fx.tool(fx.b, "prune", "--target", "all", "--apply", "--json", *args)
+                fx.assert_exit(result, 2)
+                self.assertEqual(json.loads(result.stdout)["deleted"], [])
+                for path in (first, second):
+                    self.assertEqual(fx.git_run(path, "symbolic-ref", "HEAD").stdout.strip(), "refs/heads/topic")
+                    self.assertEqual(fx.sha(path, "HEAD"), tip)
+                self.assertEqual(fx.remote_heads()["topic"], tip)
+
+    def test_reset_rewritten_refuses_unrepresented_merge_commits(self) -> None:
+        fx = self.fx
+        fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        fx.git_run(fx.b, "switch", "--track", "origin/topic")
+        fx.git_run(fx.b, "switch", "-c", "side")
+        fx.write(fx.b, "side.txt", "common patch\n")
+        fx.git_run(fx.b, "add", "side.txt")
+        fx.commit(fx.b, "common patch")
+        fx.switch(fx.b, "topic")
+        fx.git_run(fx.b, "merge", "--no-ff", "--no-commit", "side")
+        fx.write(fx.b, "merge-only.txt", "unique merge content\n")
+        fx.git_run(fx.b, "add", "merge-only.txt")
+        local = fx.commit(fx.b, "merge with unique content")
+        fx.switch(fx.b, "main")
+        fx.switch(fx.a, "topic")
+        fx.write(fx.a, "side.txt", "common patch\n")
+        fx.git_run(fx.a, "add", "side.txt")
+        fx.commit(fx.a, "equivalent patch from another device")
+        fx.write(fx.a, "upstream.txt", "upstream only\n")
+        fx.git_run(fx.a, "add", "upstream.txt")
+        fx.commit(fx.a, "upstream work")
+        fx.push(fx.a, "topic")
+        for option in ("--reset-rewritten", "--rebase-current"):
+            if option == "--rebase-current":
+                fx.switch(fx.b, "topic")
+            result = fx.tool(fx.b, "sync", "--apply", option, "--json")
+            fx.assert_exit(result, 2)
+            self.assertEqual(fx.sha(fx.b, "refs/heads/topic"), local)
+            self.assertEqual(fx.git_run(fx.b, "for-each-ref", module.ARCHIVE_PREFIX).stdout, "")
+
+    def test_sync_does_not_overwrite_ignored_files(self) -> None:
+        fx = self.fx
+        fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        fx.git_run(fx.b, "switch", "--track", "origin/topic")
+        (fx.b / ".git/info/exclude").write_text("collision.txt\n", encoding="utf-8")
+        fx.write(fx.b, "collision.txt", "ignored work\n")
+        fx.switch(fx.a, "topic")
+        fx.write(fx.a, "collision.txt", "upstream\n")
+        fx.git_run(fx.a, "add", "collision.txt")
+        fx.commit(fx.a, "upstream")
+        fx.push(fx.a, "topic")
+        for flags in ([], ["--rebase-current"]):
+            with self.subTest(flags=flags):
+                if flags:
+                    fx.write(fx.b, "local.txt", "local\n")
+                    fx.git_run(fx.b, "add", "local.txt")
+                    fx.commit(fx.b, "local")
+                before = fx.sha(fx.b, "HEAD")
+                result = fx.tool(fx.b, "sync", "--apply", *flags)
+                fx.assert_exit(result, 2)
+                self.assertEqual(fx.sha(fx.b, "HEAD"), before)
+                self.assertEqual((fx.b / "collision.txt").read_text(), "ignored work\n")
+
+        (fx.b / "collision.txt").rename(fx.b / "saved.txt")
+        result = fx.tool(fx.b, "sync", "--apply", "--rebase-current")
+        fx.assert_exit(result, 0)
+        self.assertEqual((fx.b / "saved.txt").read_text(), "ignored work\n")
+        self.assertEqual(json.loads(fx.tool(fx.b, "sync", "--apply", "--json").stdout)["actions"], [])
+
+    def test_restore_rejects_archive_with_inconsistent_tip(self) -> None:
+        fx = self.fx
+        old = fx.sha(fx.b, "HEAD")
+        new = fx.create_remote_branch("topic", file="topic.txt", content="new\n")
+        fx.fetch(fx.b)
+        ref = f"{module.ARCHIVE_PREFIX}/topic/{old}"
+        fx.git_run(fx.b, "update-ref", ref, new)
+        result = fx.tool(fx.b, "restore", ref, "--branch", "recovered")
+        fx.assert_exit(result, 1)
+        self.assertNotEqual(fx.git_run(fx.b, "show-ref", "--verify", "--quiet",
+                                     "refs/heads/recovered", check=False).returncode, 0)
+
     def test_clean_clone_has_no_findings(self) -> None:
         result = self.fx.tool(self.fx.b, "audit", "--json")
         self.fx.assert_exit(result, 0)
@@ -301,6 +461,8 @@ class RepoSyncCliTests(unittest.TestCase):
         self.fx.write(self.fx.b, "local.txt", "local\n")
         self.fx.git_run(self.fx.b, "add", "local.txt")
         old_sha = self.fx.commit(self.fx.b, "local work")
+        self.fx.branch(self.fx.b, "local-copy", old_sha)
+        self.fx.git_run(self.fx.b, "config", "rebase.updateRefs", "true")
         self.fx.switch(self.fx.a, "topic")
         self.fx.write(self.fx.a, "remote.txt", "remote\n")
         self.fx.git_run(self.fx.a, "add", "remote.txt")
@@ -313,6 +475,7 @@ class RepoSyncCliTests(unittest.TestCase):
         self.assertEqual(self.fx.sha(self.fx.b, "topic^"), self.fx.sha(self.fx.b, "origin/topic"))
         archive = f"refs/repo-sync/archive/topic/{old_sha}"
         self.assertEqual(self.fx.sha(self.fx.b, archive), old_sha)
+        self.assertEqual(self.fx.sha(self.fx.b, "refs/heads/local-copy"), old_sha)
 
     def test_rebase_conflict_aborts_and_restores(self) -> None:
         self.fx.create_remote_branch("topic")
@@ -879,6 +1042,7 @@ class RepoSyncCliTests(unittest.TestCase):
 
     def test_remove_worktree_dir_removes_only_the_named_checkout(self) -> None:
         paths = self.prepare_worktrees(["alpha", "beta"])
+        alpha = paths["alpha"].resolve()
 
         result = self.fx.tool(
             self.fx.b,
@@ -892,7 +1056,7 @@ class RepoSyncCliTests(unittest.TestCase):
         )
         self.fx.assert_exit(result, 0)
         # Git reports the checkout path with forward slashes even on Windows.
-        self.assertIn(f"worktree removed at {paths['alpha'].as_posix()}", result.stdout)
+        self.assertIn(f"worktree removed at {alpha.as_posix()}", result.stdout)
         self.assertFalse(paths["alpha"].exists())
         self.assertTrue(paths["beta"].exists())
         branches = self.fx.git_run(self.fx.b, "branch", "--format=%(refname:short)").stdout.split()
@@ -965,6 +1129,32 @@ class RepoSyncCliTests(unittest.TestCase):
         )
         self.fx.assert_exit(remote, 2)
         self.assertIn("local branches", remote.stderr)
+
+    def test_worktree_selector_accepts_same_inode_aliases(self) -> None:
+        paths = self.prepare_worktrees(["alpha"])
+        path = paths["alpha"]
+        candidates = []
+        alias = self.fx.root / "alias"
+        try:
+            alias.symlink_to(path, target_is_directory=True)
+        except OSError:
+            pass
+        else:
+            candidates.append(alias)
+        case_alias = path.with_name(path.name.upper())
+        if case_alias.exists() and case_alias.samefile(path):
+            candidates.append(case_alias)
+        if not candidates:
+            self.skipTest("filesystem has neither a case-insensitive alias nor usable symlinks")
+        for candidate in candidates:
+            audit = self.fx.tool_json(self.fx.b, "audit", "--keep-worktree", str(candidate))
+            record = next(item for item in audit["local_branches"] if item["name"] == "alpha")
+            self.assertIn("kept by --keep-worktree", " ".join(record["blockers"]))
+            conflict = self.fx.tool(self.fx.b, "prune", "--apply",
+                                    "--keep-worktree", str(candidate), "--delete-worktree", "alpha")
+            self.fx.assert_exit(conflict, 2)
+            self.assertIn("same worktree", conflict.stderr)
+            self.assertTrue(path.is_dir())
 
     def test_custom_default_branch_is_protected_from_prune(self) -> None:
         self.fx.create_remote_branch("production")
@@ -1173,6 +1363,37 @@ class RepoSyncCliTests(unittest.TestCase):
         self.fx.assert_exit(audit, 0)
         self.assertEqual(json.loads(audit.stdout)["repo"]["in_progress"], "rebase")
 
+    def test_linked_worktree_rebase_blocks_writes_when_detached(self) -> None:
+        fx = self.fx
+        fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        path = fx.root / "rebase-wt"
+        fx.git_run(fx.b, "worktree", "add", "--track", "-b", "topic", str(path), "origin/topic")
+        fx.write(path, "f.txt", "local\n")
+        fx.git_run(path, "add", "f.txt")
+        local = fx.commit(path, "local")
+        fx.switch(fx.a, "topic")
+        fx.write(fx.a, "f.txt", "remote\n")
+        fx.git_run(fx.a, "add", "f.txt")
+        fx.commit(fx.a, "remote")
+        fx.push(fx.a, "topic")
+        fx.fetch(fx.b)
+        self.assertNotEqual(fx.git_run(path, "rebase", "origin/topic", check=False).returncode, 0)
+        self.assertEqual(fx.git_run(path, "symbolic-ref", "-q", "HEAD", check=False).returncode, 1)
+        archive = f"{module.ARCHIVE_PREFIX}/topic/{local}"
+        fx.git_run(fx.b, "update-ref", archive, local)
+        for command, flags in (
+            ("sync", ["--apply"]),
+            ("prune", ["--apply", "--branch", "topic", "--allow-unmerged", "--target", "all"]),
+            ("restore", [archive, "--branch", "restored"]),
+        ):
+            result = fx.tool(fx.b, command, *flags)
+            fx.assert_exit(result, 2)
+            self.assertIn("rebase operation", result.stderr)
+        self.assertEqual(fx.sha(fx.b, "refs/heads/topic"), local)
+        self.assertEqual(fx.remote_heads()["topic"], fx.sha(fx.a, "HEAD"))
+        self.assertEqual(fx.git_run(path, "diff", "--name-only", "--diff-filter=U").stdout.strip(), "f.txt")
+
     def test_gone_upstream_prunes_only_merged_local_branches(self) -> None:
         self.fx.create_remote_branch("gone-merged", file="gm.txt", content="gm\n")
         merged_sha = self.fx.sha(self.fx.a, "gone-merged")
@@ -1323,7 +1544,7 @@ class RepoSyncUnitTests(unittest.TestCase):
         self.fx.commit(self.fx.a, "squash merge")
         self.fx.push(self.fx.a, "main")
 
-        with mock.patch.object(module, "open_pull_requests", return_value={"squashed": [17]}):
+        with mock.patch.object(module, "open_pull_requests", return_value={"main": [], "squashed": [17]}):
             snapshot = self.snapshot(check_prs=True)
         record = next(item for item in snapshot["remote_branches"] if item["name"] == "squashed")
         self.assertEqual(record["open_prs"], [17])
@@ -1338,14 +1559,66 @@ class RepoSyncUnitTests(unittest.TestCase):
             allow_unmerged=False,
             target="remote",
         )
-        plan = module.build_prune_plan(snapshot, args)
+        plan = module.build_prune_plan(snapshot, args, self.repo.git)
         item = next(item for item in plan if item["name"] == "squashed")
         self.assertEqual(item["action"], "skip")
 
     def test_check_prs_without_gh_fails_closed(self) -> None:
         with mock.patch.object(module.shutil, "which", return_value=None):
             with self.assertRaises(module.Refusal):
-                module.open_pull_requests(module.Git(self.fx.b))
+                module.open_pull_requests(module.Git(self.fx.b), "origin")
+        fx = self.fx
+        fx.create_remote_branch("topic")
+        bin_dir = fx.root / "git-only"
+        bin_dir.mkdir()
+        try:
+            (bin_dir / ("git.exe" if os.name == "nt" else "git")).symlink_to(GIT)
+        except OSError:
+            self.skipTest("cannot construct an isolated Git-only PATH")
+        env = {**fx.env, "PATH": str(bin_dir)}
+        for command, flags in (("audit", []), ("prune", ["--target", "all", "--apply"])):
+            result = fx.tool(fx.b, command, "--check-prs", *flags, env=env)
+            fx.assert_exit(result, 2)
+            self.assertIn("requires the GitHub CLI", result.stderr)
+            self.assertFalse(module.ref_exists(self.repo.git, "refs/remotes/origin/topic"))
+            self.assertIn("topic", fx.remote_heads())
+
+    def test_check_prs_uses_the_selected_head_repository_and_requires_complete_data(self) -> None:
+        self.fx.git_run(self.fx.b, "remote", "add", "review", "git@github.com:chosen/fork.git")
+        self.fx.git_run(self.fx.b, "config", "remote.origin.gh-resolved", "unrelated/repo")
+        payload = {
+            "data": {"repository": {"refs": {
+                "nodes": [{"name": "topic", "associatedPullRequests": {
+                    "nodes": [{"number": 23}], "pageInfo": {"hasNextPage": False},
+                }}],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }}},
+        }
+        results = [
+            (payload, {"topic": [23]}),
+            ({"errors": [{"message": "partial response"}], **payload}, None),
+            ({"data": {"repository": None}}, None),
+        ]
+        run = subprocess.run
+        for response, expected in results:
+            with self.subTest(response=response):
+                def fake_gh(args, **kwargs):
+                    if args[0] != "gh-fixture":
+                        return run(args, **kwargs)
+                    self.assertIn("--hostname", args)
+                    self.assertIn("github.com", args)
+                    self.assertIn("owner=chosen", args)
+                    self.assertIn("name=fork", args)
+                    self.assertIn("associatedPullRequests", " ".join(args))
+                    return subprocess.CompletedProcess(args, 0, json.dumps(response), "")
+
+                with mock.patch.object(module.shutil, "which", return_value="gh-fixture"), \
+                     mock.patch.object(module.subprocess, "run", side_effect=fake_gh):
+                    if expected is None:
+                        with self.assertRaises(module.Refusal):
+                            module.open_pull_requests(self.repo.git, "review")
+                    else:
+                        self.assertEqual(module.open_pull_requests(self.repo.git, "review"), expected)
 
     def test_remote_lease_rejects_moved_branch(self) -> None:
         self.fx.create_remote_branch("topic")
@@ -1423,6 +1696,36 @@ class RepoSyncUnitTests(unittest.TestCase):
         self.assertEqual(len(result["failed"]), 1)
         self.assertEqual(self.fx.sha(self.fx.b, "topic"), moved_sha)
         self.assertEqual(self.fx.sha(self.fx.b, f"refs/repo-sync/archive/topic/{old_sha}"), old_sha)
+
+    def test_worktree_remove_failure_keeps_remote_and_archive(self) -> None:
+        fx = self.fx
+        tip = fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        path = fx.root / "checkout"
+        fx.git_run(fx.b, "worktree", "add", "--track", "-b", "topic", str(path), "origin/topic")
+        snapshot = module.build_snapshot(
+            self.repo, offline=False, prune_remote_refs=False, stale_days=90,
+            check_prs=False, protected_extra=[], worktree_delete=["topic"],
+        )
+        args = mock.Mock(branch=[], merged=True, gone=False, stale_days=None,
+                         allow_unmerged=False, target="all", remove_worktree_dir=True)
+        plan = module.build_prune_plan(snapshot, args, self.repo.git)
+        with mock.patch.object(module, "remove_worktree", side_effect=module.GitError("fixture error")):
+            failed = module.apply_prune_plan(self.repo, snapshot, plan, apply=True, target="all")
+        self.assertEqual(failed["deleted"], [])
+        self.assertIn("tip archived", failed["failed"][0]["error"])
+        self.assertEqual(failed["skipped"][0]["target"], "remote")
+        self.assertEqual(fx.sha(path, "HEAD"), tip)
+        self.assertEqual(fx.remote_heads()["topic"], tip)
+        self.assertEqual(fx.sha(fx.b, f"{module.ARCHIVE_PREFIX}/topic/{tip}"), tip)
+
+        retry = fx.tool_json(fx.b, "prune", "--target", "all", "--delete-worktree", "topic",
+                             "--remove-worktree-dir", "--apply")
+        self.assertEqual([item["target"] for item in retry["deleted"]], ["local", "remote"])
+        self.assertFalse(path.exists())
+        self.assertNotIn("topic", fx.remote_heads())
+        again = fx.tool_json(fx.b, "prune", "--target", "all", "--apply")
+        self.assertEqual(again["deleted"], [])
 
     def test_delete_local_branch_requires_current_tip(self) -> None:
         self.fx.create_remote_branch("topic")

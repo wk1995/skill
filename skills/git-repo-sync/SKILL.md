@@ -83,7 +83,9 @@ unmerged branch can only be removed when the user names it and passes
 
 - `audit` never changes a branch or the worktree. It refreshes remote-tracking
   refs with `git fetch` unless `--offline` is given. `sync` and `prune` without
-  `--apply` are dry runs but still fetch unless `--offline` is given.
+  `--apply` still fetch unless `--offline` is given. Fetches map only remote
+  branch heads into the selected remote-tracking namespace and skip tags and
+  submodules.
 - Every `sync` or `prune` mutation requires `--apply`; `restore` is an explicit
   branch-creation command.
 - Never push commits or force-push history. `sync` only fast-forwards, rebases
@@ -103,36 +105,38 @@ unmerged branch can only be removed when the user names it and passes
   clean checkout is only a checkout, so the branch can be pruned. Only when the
   local branch is deleted is that worktree detached at the archived tip, so it
   never ends up with an unborn HEAD; `--target remote` leaves every checkout as
-  it is. A worktree whose directory was removed is a stale record: it neither
-  blocks the branch nor has anything to detach, so `git worktree prune` cleans
-  it up separately.
+  it is. A branch checked out in multiple worktrees is held. A worktree whose
+  directory was removed is a stale record that `git worktree prune` cleans up
+  separately.
 - Checkouts can be chosen one by one, by branch name or by path, when a
   repository has several of them. `--keep-worktree <selector>` keeps a checkout
   that would otherwise be released; `--delete-worktree <selector>` is a
   whitelist, so every checkout it does not name is kept with the reason `not
   selected by --delete-worktree`. A selector that matches no worktree is refused
-  (exit 2) rather than ignored, and naming the same worktree in both flags is
-  refused too. Neither flag lifts the uncommitted-work or stash rule, and
-  neither makes an unmerged branch deletable.
+  (exit 2). Selectors that match several worktrees and worktrees named by both
+  flags are also refused. Require an absolute checkout path for an ambiguous
+  selector. The uncommitted-work, stash, and merge proof rules still apply.
 - A checkout is only removed from disk when the user asks for it:
   `--remove-worktree-dir` together with `--delete-worktree` removes the directory
-  after the branch is deleted. It never forces: modified or untracked files make
-  the removal fail, the branch survives, and the run exits 2. Without the flag the
-  checkout stays where it is and is merely detached.
+  before deleting the branch, after archiving its tip. Modified, untracked, or
+  ignored files, locked worktrees, and nested worktrees block removal. When the
+  removal is blocked or fails, the corresponding remote branch is also held
+  under `--target all`. Without the flag the checkout is detached in place.
 - Bulk deletion of unmerged branches is impossible. `--allow-unmerged` requires
   one or more explicit `--branch` names and is intended for an abandoned branch
   the user has confirmed can be removed.
 - Archive the tip under `refs/repo-sync/archive/<branch>/<sha>` before deleting
   anything. Abort if the archive cannot be created or verified.
 - Delete a remote branch with
-  `git push --force-with-lease=refs/heads/<branch>:<sha> --delete`. A remote
-  branch that moved after the audit must be rejected, not deleted.
+  `git push --force-with-lease=refs/heads/<branch>:<sha> --delete`. The remote
+  must have one push URL matching its fetch URL. A moved branch is rejected.
 - A tracked worktree change blocks updating the current branch. Untracked files
   never block an `update-ref` fast-forward of a non-current branch and are
   preserved. On the current branch they are preserved too, but git refuses the
   fast-forward when it would have to overwrite one; the branch and the file are
-  then left untouched and the run exits 2. Never stash, reset, or discard user
-  changes automatically.
+  then left untouched and the run exits 2. A colliding ignored file also blocks
+  a current-branch move. Preserve user changes and keep the archive available
+  if rebase recovery needs manual intervention.
 - A merge, rebase, cherry-pick, revert, or bisect in progress blocks every
   mutation. Run `audit` only.
 - A shallow clone blocks cleanup unless `--allow-shallow` is given. A branch
@@ -141,8 +145,9 @@ unmerged branch can only be removed when the user names it and passes
   `gh-pages` or a branch in a depth-limited shallow clone, is reported as
   `unrelated` and treated as unmerged. It never blocks `audit`, and it is only
   deleted when it is named with `--branch` and `--allow-unmerged`.
-- `--check-prs` is fail closed: if `gh` is missing, unauthenticated, or returns
-  an error, no deletion happens.
+- `--check-prs` looks up open PRs by their head branch in the selected GitHub
+  remote, including branches used for PRs to another repository. A missing
+  `gh`, authentication error, or incomplete response blocks deletion.
 - Never delete a branch that has an open pull request when `--check-prs` was
   requested.
 - Archives are local refs. They are not pushed by this tool; a `git push
@@ -157,8 +162,9 @@ unmerged branch can only be removed when the user names it and passes
 | `behind` | Local is an ancestor of upstream. | Fast-forward |
 | `ahead` | Local has commits that are not upstream. | Report only; publishing is separate |
 | `diverged` | Both sides have unique commits. | Stop; `--rebase-current` or manual resolution |
-| `rewritten-upstream` | Both sides differ, but every local patch already exists upstream. | `--reset-rewritten` (non-current) or `--rebase-current` |
+| `rewritten-upstream` | Every local patch exists upstream and there are no local-only merge commits. | `--reset-rewritten` (non-current) or `--rebase-current` |
 | `upstream-gone` | The configured upstream branch no longer exists. | Archive and prune locally, or re-publish |
+| `upstream-unavailable` | The advertised upstream commit is missing locally. | Retry after fetching the branch |
 | `unpublished` | No upstream is configured. | Report only |
 | `foreign-upstream` | Upstream belongs to another remote. | Report only; run the tool against that remote |
 
@@ -205,6 +211,8 @@ python3 <skill-dir>/scripts/repo_sync.py sync --apply --reset-rewritten
   that checkout. Fast-forward it from the worktree that has it.
 - `--rebase-current` replays the current branch on its upstream, aborts on
   conflict, and leaves the original branch restored. The old tip stays archived.
+  Local-only merge commits require a manual rebase. Automatic rebase uses
+  Git 2.38+ to disable the configuration that updates other local branches.
 - `--reset-rewritten` moves a non-current branch to upstream only when all its
   patches are already upstream.
 - Dry-run output exits 0 even when it reports blocked branches; inspect the JSON
@@ -234,7 +242,7 @@ python3 <skill-dir>/scripts/repo_sync.py prune --target local --keep-worktree re
   path. Use `--delete-worktree` to release only some of several checkouts, and
   `--keep-worktree` to protect one. Both are repeatable, and an unmatched
   selector is refused.
-- `--remove-worktree-dir` removes the named checkout after its branch is deleted;
+- `--remove-worktree-dir` removes the named checkout before deleting its branch;
   without it the checkout is kept and only detached.
 - `--strict` makes a dry run exit 2 when it has deletion candidates.
 - Exit 2 after `--apply` means an explicitly named branch was skipped or a

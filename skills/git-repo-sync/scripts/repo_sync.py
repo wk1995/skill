@@ -2,7 +2,7 @@
 """Audit and reconcile a Git clone with its remote across devices and teammates.
 
 The default mode is read-only. Branch deletion always requires ``--apply``,
-refuses protected or checked-out branches, archives the deleted tip under
+protects current and active checkouts, archives the deleted tip under
 ``refs/repo-sync/archive/``, and validates the remote tip with a push lease
 before deleting it. The tool never pushes commits, never force-pushes history,
 and never rewrites a branch without an explicit flag.
@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
+from urllib.parse import urlsplit
 
 SCHEMA_VERSION = 1
 ARCHIVE_PREFIX = "refs/repo-sync/archive"
@@ -35,6 +36,7 @@ IN_PROGRESS_MARKERS = (
     ("BISECT_LOG", "bisect"),
 )
 SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+HEADS_PREFIX = "refs/heads/"
 UNRELATED_BLOCKER = "unmerged content: no common ancestor with the default branch"
 
 
@@ -93,6 +95,10 @@ def one_line(value: str, limit: int = 500) -> str:
 
 
 def same_path(left: str | os.PathLike[str], right: str | os.PathLike[str]) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        pass
     return os.path.normcase(os.path.realpath(str(left))) == os.path.normcase(
         os.path.realpath(str(right))
     )
@@ -120,15 +126,19 @@ class Git:
         ]
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_OPTIONAL_LOCKS"] = "0"
         if extra_env:
             env.update(extra_env)
         result = subprocess.run(
             command,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="backslashreplace",
             env=env,
+        )
+        result = subprocess.CompletedProcess(
+            result.args,
+            result.returncode,
+            result.stdout.decode("utf-8", "surrogateescape"),
+            result.stderr.decode("utf-8", "surrogateescape"),
         )
         if check and result.returncode != 0:
             detail = one_line(result.stderr or result.stdout, 2000)
@@ -137,6 +147,9 @@ class Git:
 
     def out(self, *args: str, check: bool = True) -> str:
         return self.run(*args, check=check).stdout.strip()
+
+    def path(self, *args: str) -> str:
+        return self.run(*args).stdout.removesuffix("\n")
 
 
 @dataclass
@@ -160,7 +173,7 @@ def resolve_repository(options: argparse.Namespace) -> Repository:
         raise GitError(f"not a Git worktree: {raw_path}")
     if is_true(probe.out("rev-parse", "--is-bare-repository")):
         raise GitError("bare repositories are not supported; run this tool in a clone")
-    root = Path(probe.out("rev-parse", "--show-toplevel"))
+    root = Path(probe.path("rev-parse", "--show-toplevel"))
     git = Git(root)
     remotes = [line for line in git.out("remote").splitlines() if line]
     if options.remote:
@@ -181,7 +194,7 @@ def tracking_refs(git: Git, remote: str) -> dict[str, str]:
     output = git.out("for-each-ref", f"--format={fmt}", f"refs/remotes/{remote}")
     refs: dict[str, str] = {}
     prefix = f"refs/remotes/{remote}/"
-    for line in output.splitlines():
+    for line in output.split("\n"):
         if not line:
             continue
         ref, _, sha = line.partition("\0")
@@ -192,10 +205,39 @@ def tracking_refs(git: Git, remote: str) -> dict[str, str]:
     return refs
 
 
+def fetch_tracking_refs(git: Git, remote: str, *, prune: bool) -> None:
+    prefix = f"refs/remotes/{remote}/"
+    other_remotes = git.out("remote").splitlines()
+    if any(other != remote and (other.casefold() == remote.casefold()
+                               or other.casefold().startswith(remote.casefold() + "/")
+                               or remote.casefold().startswith(other.casefold() + "/"))
+           for other in other_remotes):
+        raise Refusal(f"remote-tracking namespace for {remote!r} overlaps another configured remote")
+    for line in git.out("for-each-ref", "--format=%(refname)%00%(symref)", prefix).split("\n"):
+        ref, _, target = line.partition("\0")
+        if target and (ref != prefix + "HEAD" or not target.startswith(prefix)):
+            raise Refusal(f"unexpected symbolic remote-tracking ref {ref}")
+    git.run(
+        "fetch", "--refmap=", "--no-tags", "--no-prune-tags", "--no-recurse-submodules",
+        "--prune" if prune else "--no-prune", "--", remote,
+        f"+{HEADS_PREFIX}*:{prefix}*",
+    )
+
+
+def check_push_destination(git: Git, remote: str) -> None:
+    fetch_urls = git.out("remote", "get-url", "--all", "--", remote).splitlines()
+    push_urls = git.out("remote", "get-url", "--push", "--all", "--", remote).splitlines()
+    if len(fetch_urls) != 1 or push_urls != fetch_urls:
+        raise Refusal(f"remote {remote!r} must have one push URL matching its fetch URL")
+    mirror = git.run("config", "--type=bool", "--get", f"remote.{remote}.mirror", check=False)
+    if mirror.returncode == 0 and is_true(mirror.stdout):
+        raise Refusal(f"remote {remote!r} is configured as a push mirror")
+
+
 def remote_heads(git: Git, remote: str) -> dict[str, str]:
-    result = git.run("ls-remote", "--heads", remote)
+    result = git.run("ls-remote", "--heads", "--", remote)
     heads: dict[str, str] = {}
-    for line in result.stdout.splitlines():
+    for line in result.stdout.split("\n"):
         sha, _, ref = line.partition("\t")
         if ref.startswith("refs/heads/"):
             heads[ref[len("refs/heads/"):]] = sha
@@ -203,10 +245,10 @@ def remote_heads(git: Git, remote: str) -> dict[str, str]:
 
 
 def remote_default_branch(git: Git, remote: str) -> str | None:
-    result = git.run("ls-remote", "--symref", remote, "HEAD", check=False)
+    result = git.run("ls-remote", "--symref", "--", remote, "HEAD", check=False)
     if result.returncode != 0:
         return None
-    for line in result.stdout.splitlines():
+    for line in result.stdout.split("\n"):
         match = re.match(r"^ref: refs/heads/(\S+)\tHEAD$", line)
         if match:
             return match.group(1)
@@ -270,7 +312,7 @@ def local_branches(git: Git) -> list[dict[str, Any]]:
     fmt = "%(refname)%00%(objectname)%00%(upstream)%00%(committerdate:unix)"
     output = git.out("for-each-ref", f"--format={fmt}", "refs/heads")
     records: list[dict[str, Any]] = []
-    for line in output.splitlines():
+    for line in output.split("\n"):
         if not line:
             continue
         ref, sha, upstream, timestamp = line.split("\0")
@@ -292,6 +334,8 @@ def _worktree_record(current: dict[str, str]) -> dict[str, Any]:
         "branch": branch_ref[len("refs/heads/"):] if branch_ref.startswith("refs/heads/") else None,
         "detached": "detached" in current,
         "bare": "bare" in current,
+        "locked": "locked" in current,
+        "prunable": "prunable" in current,
     }
 
 
@@ -393,6 +437,30 @@ def worktree_hold_reason(worktree: dict[str, Any], stashes: int) -> str | None:
     return None
 
 
+def worktree_removal_blocker(git: Git, checkout: dict[str, Any]) -> str | None:
+    path = checkout["path"]
+    if checkout.get("locked"):
+        return f"worktree at {path} is locked"
+    if not Path(path).is_dir():
+        return f"worktree at {path} has no directory to remove"
+    if (checkout.get("dirty") or {}).get("untracked"):
+        return f"worktree at {path} has untracked files"
+    ignored = Git(Path(path)).out(
+        "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"
+    )
+    if ignored:
+        return f"worktree at {path} contains ignored files"
+    registered = worktrees(git)
+    if registered and same_path(path, registered[0]["path"]):
+        return f"worktree at {path} is the main checkout"
+    root = Path(path).resolve()
+    for item in registered:
+        other = Path(item["path"]).resolve()
+        if root in other.parents:
+            return f"worktree at {path} contains another registered worktree"
+    return None
+
+
 def worktree_key(path: str) -> str:
     """Identity of a checkout, tolerant of case and of relative spellings."""
     return os.path.normcase(os.path.realpath(path))
@@ -419,7 +487,9 @@ def match_worktrees(
         if not hits:
             missing.append(selector)
             continue
-        selected.update(worktree_key(item["path"]) for item in hits)
+        if len(hits) > 1:
+            raise Refusal(f"{option} selector {selector!r} matches multiple worktrees; use a path")
+        selected.add(worktree_key(hits[0]["path"]))
     if missing:
         raise Refusal(
             f"{option} matched no worktree with a branch checked out: "
@@ -429,7 +499,7 @@ def match_worktrees(
 
 
 def worktree_context(
-    worktree_map: dict[str, dict[str, Any]],
+    worktree_map: dict[str, list[dict[str, Any]]],
     name: str,
     repo_path: str,
     stashes: int,
@@ -443,9 +513,13 @@ def worktree_context(
     every checkout it does not name is kept, which is how a repository with
     several worktrees releases only the ones the user chose.
     """
-    holder = worktree_map.get(name)
-    if not holder or same_path(holder["path"], repo_path):
+    holders = worktree_map.get(name, [])
+    other = [holder for holder in holders if not same_path(holder["path"], repo_path)]
+    if not other:
         return None, None
+    if len(holders) > 1:
+        return other[0]["path"], f"checked out in multiple worktrees: {name}"
+    holder = other[0]
     path = holder["path"]
     if worktree_key(path) in keep:
         return path, f"checked out in {path} (kept by --keep-worktree)"
@@ -455,10 +529,25 @@ def worktree_context(
 
 
 def operation_in_progress(git: Git) -> str | None:
-    git_dir = Path(git.out("rev-parse", "--absolute-git-dir"))
+    git_dir = Path(git.path("rev-parse", "--absolute-git-dir"))
     for marker, label in IN_PROGRESS_MARKERS:
         if (git_dir / marker).exists():
             return label
+    return None
+
+
+def repository_operation(git: Git, registered: Sequence[dict[str, Any]] | None = None) -> str | None:
+    active = operation_in_progress(git)
+    if active:
+        return active
+    if registered is None:
+        registered = worktrees(git)
+    for item in registered:
+        path = item["path"]
+        if path and not item["bare"] and Path(path).is_dir() and not same_path(path, git.cwd):
+            active = operation_in_progress(Git(Path(path)))
+            if active:
+                return active
     return None
 
 
@@ -482,6 +571,10 @@ def unique_patch_count(git: Git, upstream_ref: str, sha: str) -> int | None:
     if result.returncode != 0:
         return None
     return sum(1 for line in result.stdout.splitlines() if line.startswith("+"))
+
+
+def has_local_merges(git: Git, upstream: str, local: str) -> bool:
+    return bool(git.out("rev-list", "--merges", "--max-count=1", f"{upstream}..{local}"))
 
 
 def commit_timestamp(git: Git, sha: str) -> int | None:
@@ -566,75 +659,131 @@ class MergeChecker:
         return state
 
 
-def open_pull_requests(git: Git) -> dict[str, list[int]]:
+PR_REFS_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    refs(refPrefix: "refs/heads/", first: 100, after: $cursor) {
+      nodes {
+        name
+        associatedPullRequests(states: [OPEN], first: 100) {
+          nodes { number }
+          pageInfo { hasNextPage }
+        }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+
+def github_remote(git: Git, remote: str) -> tuple[str, str, str]:
+    url = git.out("remote", "get-url", "--", remote)
+    if "://" in url:
+        parsed = urlsplit(url)
+        host, path = parsed.hostname, parsed.path
+        if parsed.scheme not in {"https", "ssh", "git"} or parsed.query or parsed.fragment:
+            host = None
+    else:
+        scp = re.fullmatch(r"(?:[^@/:]+@)?([^@/:]+):(.+)", url)
+        host, path = scp.groups() if scp else (None, "")
+    names = re.fullmatch(r"/?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?", path)
+    if not host or not names:
+        raise Refusal("--check-prs needs the selected remote to use a GitHub repository URL")
+    host = host.lower()
+    if host == "ssh.github.com":
+        host = "github.com"
+    return host, *names.groups()
+
+
+def open_pull_requests(git: Git, remote: str) -> dict[str, list[int]]:
     gh = shutil.which("gh")
     if not gh:
         raise Refusal("--check-prs requires the GitHub CLI (gh) on PATH; refusing to guess PR state")
+    host, owner, name = github_remote(git, remote)
     env = os.environ.copy()
     env.update({"GH_PROMPT_DISABLED": "1", "GH_PAGER": "cat", "GH_NO_UPDATE_NOTIFIER": "1"})
-    result = subprocess.run(
-        [gh, "pr", "list", "--state", "open", "--limit", "1000", "--json", "headRefName,number"],
-        cwd=git.cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="backslashreplace",
-        env=env,
-    )
-    if result.returncode != 0:
-        detail = one_line(result.stderr or result.stdout)
-        raise Refusal(f"gh pr list failed; refusing to delete branches without PR state: {detail}")
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise Refusal(f"gh pr list returned invalid JSON: {error}") from error
-    if not isinstance(payload, list):
-        raise Refusal("gh pr list returned an unexpected payload")
-    if len(payload) >= 1000:
-        raise Refusal(
-            "gh returned the maximum number of open pull requests; "
-            "refusing to guess which branches have no review"
-        )
     mapping: dict[str, list[int]] = {}
-    for item in payload:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("headRefName")
-        number = item.get("number")
-        if isinstance(name, str) and isinstance(number, int):
-            mapping.setdefault(name, []).append(number)
-    return mapping
+    cursors: set[str] = set()
+    cursor = None
+    count = 0
+    while True:
+        args = [
+            gh, "api", "graphql", "--hostname", host, "-f", f"query={PR_REFS_QUERY}",
+            "-f", f"owner={owner}", "-f", f"name={name}",
+        ]
+        if cursor:
+            args.extend(("-f", f"cursor={cursor}"))
+        result = subprocess.run(args, cwd=git.cwd, capture_output=True, text=True,
+                                encoding="utf-8", env=env)
+        if result.returncode != 0:
+            detail = one_line(result.stderr or result.stdout)
+            raise Refusal(f"GitHub PR lookup failed for {host}/{owner}/{name}: {detail}")
+        try:
+            payload = json.loads(result.stdout)
+            if payload.get("errors"):
+                raise ValueError("GitHub returned GraphQL errors")
+            refs = payload["data"]["repository"]["refs"]
+            for item in refs["nodes"]:
+                branch = item["name"]
+                pulls = item["associatedPullRequests"]
+                numbers = [pull["number"] for pull in pulls["nodes"]]
+                if not isinstance(branch, str) or branch in mapping or any(
+                    type(number) is not int or number < 1 for number in numbers
+                ):
+                    raise ValueError("invalid branch or pull request")
+                more_pulls = pulls["pageInfo"]["hasNextPage"]
+                if type(more_pulls) is not bool:
+                    raise ValueError("invalid pull request page info")
+                count += len(numbers)
+                if more_pulls or count >= 1000:
+                    raise Refusal("open pull request lookup reached its limit; refusing incomplete PR state")
+                mapping[branch] = numbers
+            page = refs["pageInfo"]
+            more_refs = page["hasNextPage"]
+            if type(more_refs) is not bool:
+                raise ValueError("invalid branch page info")
+            if not more_refs:
+                return mapping
+            cursor = page["endCursor"]
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise ValueError("invalid branch pagination cursor")
+            cursors.add(cursor)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise Refusal(f"GitHub PR lookup returned incomplete data: {error}") from error
 
 
 def archive_ref(branch: str, sha: str) -> str:
     return f"{ARCHIVE_PREFIX}/{branch}/{sha}"
 
 
+def ref_exists(git: Git, ref: str) -> bool:
+    return git.run("show-ref", "--verify", "--quiet", ref, check=False).returncode == 0
+
+
 def archive_tip(git: Git, branch: str, sha: str) -> str:
     ref = archive_ref(branch, sha)
-    existing = git.run("show-ref", "--verify", "--quiet", ref, check=False)
-    if existing.returncode == 0:
-        current = git.out("rev-parse", ref)
-        if current != sha:
-            raise GitError(f"archive ref {ref} already points to {current}, not {sha}")
-        return ref
-    git.run("update-ref", ref, sha)
-    if git.out("rev-parse", ref) != sha:
-        raise GitError(f"failed to verify archive ref {ref}")
+    if git.run("symbolic-ref", "-q", ref, check=False).returncode == 0:
+        raise GitError(f"archive ref {ref} is symbolic")
+    existing = git.run("rev-parse", "--verify", ref, check=False)
+    if existing.returncode != 0:
+        git.run("update-ref", "--no-deref", ref, sha, "0" * len(sha))
+    if git.out("rev-parse", "--verify", ref) != sha:
+        raise GitError(f"archive ref {ref} does not point to {sha}")
     return ref
 
 
 def list_archives(git: Git) -> list[dict[str, Any]]:
-    fmt = "%(refname)%00%(objectname)%00%(committerdate:unix)"
+    fmt = "%(refname)%00%(objectname)%00%(committerdate:unix)%00%(symref)"
     output = git.out("for-each-ref", f"--format={fmt}", ARCHIVE_PREFIX)
     archives: list[dict[str, Any]] = []
-    for line in output.splitlines():
+    for line in output.split("\n"):
         if not line:
             continue
-        ref, sha, timestamp = line.split("\0")
+        ref, sha, timestamp, symbolic = line.split("\0")
         remainder = ref[len(ARCHIVE_PREFIX) + 1:]
         branch, _, leaf = remainder.rpartition("/")
-        if not branch or not SHA_RE.match(leaf):
+        if not branch or symbolic or not SHA_RE.fullmatch(leaf) or leaf != sha:
             continue
         when = int(timestamp) if timestamp else None
         archives.append(
@@ -654,8 +803,18 @@ def check_branch_name(git: Git, name: str) -> None:
     if not name or name.startswith("-"):
         raise GitError(f"invalid branch name: {name!r}")
     result = git.run("check-ref-format", "--branch", name, check=False)
-    if result.returncode != 0:
+    if result.returncode != 0 or result.stdout.rstrip("\n") != name:
         raise GitError(f"invalid branch name: {name!r}")
+
+
+def current_branch(git: Git) -> str | None:
+    result = git.run("symbolic-ref", "-q", "HEAD", check=False)
+    ref = result.stdout.rstrip("\n")
+    if result.returncode == 1:
+        return None
+    if result.returncode != 0 or not ref.startswith(HEADS_PREFIX):
+        raise GitError("could not identify the checked-out branch")
+    return ref[len(HEADS_PREFIX):]
 
 
 @dataclass
@@ -684,17 +843,18 @@ def base_facts(git: Git) -> dict[str, Any]:
     head = git.run("rev-parse", "--verify", "HEAD", check=False)
     if head.returncode != 0:
         raise GitError("repository has no commits")
-    current = git.run("symbolic-ref", "--short", "-q", "HEAD", check=False)
+    current = current_branch(git)
     dirty_tracked, dirty_untracked = dirty_counts(git)
+    registered = worktree_states(git)
     return {
         "head_sha": head.stdout.strip(),
-        "current_branch": current.stdout.strip() if current.returncode == 0 else None,
-        "detached": current.returncode != 0,
+        "current_branch": current,
+        "detached": current is None,
         "dirty": {"tracked": dirty_tracked, "untracked": dirty_untracked},
-        "in_progress": operation_in_progress(git),
+        "in_progress": repository_operation(git, registered),
         "stashes": stash_count(git),
         "shallow": is_true(git.out("rev-parse", "--is-shallow-repository")),
-        "worktrees": worktree_states(git),
+        "worktrees": registered,
     }
 
 
@@ -720,6 +880,7 @@ def build_snapshot(
     )
     if keep_paths and delete_paths and keep_paths & delete_paths:
         raise Refusal("--keep-worktree and --delete-worktree name the same worktree")
+    pr_map = open_pull_requests(git, repo.remote) if check_prs else {}
     spelling = {
         worktree_key(item["path"]): item["path"]
         for item in facts["worktrees"]
@@ -728,14 +889,7 @@ def build_snapshot(
     before = tracking_refs(git, repo.remote)
     fetch_info: dict[str, Any] = {"performed": False, "updated": [], "pruned": []}
     if not offline:
-        args = ["fetch"]
-        if prune_remote_refs:
-            args.append("--prune")
-        args.append(repo.remote)
-        result = git.run(*args, check=False)
-        if result.returncode != 0:
-            detail = one_line(result.stderr or result.stdout)
-            raise GitError(f"git fetch {repo.remote} failed: {detail or 'unknown error'}")
+        fetch_tracking_refs(git, repo.remote, prune=prune_remote_refs)
         fetch_info["performed"] = True
     after = tracking_refs(git, repo.remote)
     fetch_info["updated"] = sorted(name for name, sha in after.items() if before.get(name) != sha)
@@ -749,6 +903,8 @@ def build_snapshot(
         heads = remote_heads(git, repo.remote)
         if not heads:
             raise GitError(f"remote {repo.remote!r} has no branches")
+    if check_prs and not heads.keys() <= pr_map.keys():
+        raise Refusal("GitHub PR lookup did not cover every advertised branch; retry after refs settle")
 
     stale_tracking = [] if offline else sorted(set(after) - set(heads))
     default_branch, detected_default = resolve_default_branch(
@@ -784,16 +940,11 @@ def build_snapshot(
         patch_counts={},
     )
 
-    pr_map: dict[str, list[int]] = {}
-    if check_prs:
-        pr_map = open_pull_requests(git)
-
-    worktree_map = {
-        item["branch"]: item
-        for item in facts["worktrees"]
-        if item["branch"] and item["path"]
-    }
-    current_branch = facts["current_branch"]
+    worktree_map: dict[str, list[dict[str, Any]]] = {}
+    for item in facts["worktrees"]:
+        if item["branch"] and item["path"]:
+            worktree_map.setdefault(item["branch"], []).append(item)
+    checked_out_branch = facts["current_branch"]
 
     local_records: list[dict[str, Any]] = []
     for item in local_branches(git):
@@ -806,6 +957,7 @@ def build_snapshot(
         behind: int | None = None
         status = "unpublished"
         unique: int | None = None
+        local_merges = False
 
         if upstream:
             prefix = f"refs/remotes/{repo.remote}/"
@@ -816,8 +968,11 @@ def build_snapshot(
                     status = "upstream-gone"
                     if git.run("show-ref", "--verify", "--quiet", upstream, check=False).returncode == 0:
                         ahead, behind = ahead_behind(git, upstream, sha)
+                elif not commit_available(git, heads[upstream_branch]):
+                    status = "upstream-unavailable"
                 else:
-                    ahead, behind = ahead_behind(git, upstream, sha)
+                    upstream_sha = heads[upstream_branch]
+                    ahead, behind = ahead_behind(git, upstream_sha, sha)
                     if ahead == 0 and behind == 0:
                         status = "up-to-date"
                     elif behind == 0:
@@ -826,8 +981,9 @@ def build_snapshot(
                         status = "behind"
                     else:
                         status = "diverged"
-                        unique = ctx.patches(upstream, sha)
-                        if unique == 0:
+                        unique = ctx.patches(upstream_sha, sha)
+                        local_merges = has_local_merges(git, upstream_sha, sha)
+                        if unique == 0 and not local_merges:
                             status = "rewritten-upstream"
             else:
                 status = "foreign-upstream"
@@ -843,7 +999,7 @@ def build_snapshot(
         checked_out_path, worktree_hold = worktree_context(
             worktree_map, name, repo.path, facts["stashes"], keep_paths, delete_paths
         )
-        is_current = name == current_branch
+        is_current = name == checked_out_branch
         blockers: list[str] = []
         if protected:
             blockers.append("protected branch")
@@ -860,7 +1016,7 @@ def build_snapshot(
                 blockers.append("merge detection unavailable; branch is treated as unmerged")
             else:
                 blockers.append("unmerged content")
-        open_prs = pr_map.get(name, [])
+        open_prs = sorted(set(pr_map.get(name, [])) | set(pr_map.get(upstream_branch, [])))
         if open_prs:
             blockers.append("open pull request " + ", ".join(f"#{number}" for number in open_prs))
 
@@ -875,6 +1031,7 @@ def build_snapshot(
                 "ahead": ahead,
                 "behind": behind,
                 "unique_patches": unique,
+                "local_merges": local_merges,
                 "merge_state": merge_state,
                 "merged": merged,
                 "protected": protected,
@@ -905,7 +1062,7 @@ def build_snapshot(
         checked_out_path, worktree_hold = worktree_context(
             worktree_map, name, repo.path, facts["stashes"], keep_paths, delete_paths
         )
-        is_current = name == current_branch
+        is_current = name == checked_out_branch
         blockers: list[str] = []
         if protected:
             blockers.append("protected branch")
@@ -972,6 +1129,8 @@ def build_snapshot(
             findings.append(f"local branch {record['name']} tracks a rewritten upstream")
         elif record["status"] == "upstream-gone":
             findings.append(f"local branch {record['name']} has no upstream branch")
+        elif record["status"] == "upstream-unavailable":
+            findings.append(f"upstream commit for {record['name']} is not available locally")
         elif record["status"] == "foreign-upstream":
             findings.append(f"local branch {record['name']} tracks another remote")
         if record["review_candidate"]:
@@ -1228,7 +1387,7 @@ def build_sync_actions(snapshot: dict[str, Any], args: argparse.Namespace) -> li
                     }
                 )
             elif status in ("diverged", "rewritten-upstream"):
-                if args.rebase_current:
+                if args.rebase_current and not record["local_merges"]:
                     actions.append(
                         {
                             "kind": "rebase",
@@ -1247,7 +1406,11 @@ def build_sync_actions(snapshot: dict[str, Any], args: argparse.Namespace) -> li
                             "kind": "blocked",
                             "branch": name,
                             "status": "blocked",
-                            "reason": "history diverged; re-run with --rebase-current or resolve manually",
+                            "reason": (
+                                "local merge commits require a manual rebase"
+                                if record["local_merges"]
+                                else "history diverged; re-run with --rebase-current or resolve manually"
+                            ),
                         }
                     )
         else:
@@ -1299,25 +1462,68 @@ def build_sync_actions(snapshot: dict[str, Any], args: argparse.Namespace) -> li
     return actions
 
 
-def apply_sync_actions(
-    repo: Repository,
-    remote: str,
-    actions: list[dict[str, Any]],
-) -> None:
+def require_branch_tip(git: Git, name: str, sha: str) -> None:
+    ref = f"{HEADS_PREFIX}{name}"
+    symbolic = git.run("symbolic-ref", "-q", "--no-recurse", ref, check=False)
+    tip = git.run("rev-parse", "--verify", ref, check=False)
+    if symbolic.returncode != 1 or tip.returncode != 0 or tip.stdout.strip() != sha:
+        raise GitError(f"branch {name} changed after planning")
+
+
+def ignored_rebase_collision(git: Git, upstream: str, local: str) -> str | None:
+    ignored = git.run("ls-files", "-z", "--others", "--ignored", "--exclude-standard").stdout
+    if not ignored:
+        return None
+    target = git.run("ls-tree", "-r", "-z", "--name-only", upstream).stdout
+    replay = git.run(
+        "log", "--format=", "--name-only", "--no-renames", "-z", f"{upstream}..{local}"
+    ).stdout
+    ignore_case = is_true(git.out("config", "--type=bool", "--get", "core.ignorecase", check=False))
+
+    def key(path: str) -> str:
+        return path.casefold() if ignore_case else path
+
+    def parents(path: str) -> Iterable[str]:
+        parts = path.split("/")
+        return ("/".join(parts[:index]) for index in range(1, len(parts)))
+
+    changed = {key(path) for path in (target + replay).split("\0") if path}
+    directories = {parent for path in changed for parent in parents(path)}
+    for path in ignored.split("\0"):
+        name = key(path)
+        if name in changed or name in directories or any(parent in changed for parent in parents(name)):
+            return path
+    return None
+
+
+def apply_sync_actions(repo: Repository, actions: list[dict[str, Any]]) -> None:
     git = repo.git
     for action in actions:
         if action["status"] != "planned":
             continue
         branch = action["branch"]
         ref = f"refs/heads/{branch}"
-        upstream_branch = action["upstream_branch"]
         try:
+            require_branch_tip(git, branch, action["from"])
+            registered = worktrees(git)
+            if repository_operation(git, registered):
+                raise GitError("a repository operation started after planning")
+            current = current_branch(git)
+            in_current = action["method"] != "update-ref"
+            holders = [item for item in registered
+                       if item["branch"] == branch and Path(item["path"]).is_dir()]
+            if in_current:
+                if current != branch or any(not same_path(item["path"], git.cwd) for item in holders):
+                    raise GitError("the checked-out branch changed after planning")
+                if dirty_counts(git)[0]:
+                    raise GitError("the current checkout has tracked changes")
+            elif current == branch or holders:
+                raise GitError(f"branch {branch} is now checked out")
+
             if action["kind"] == "fast-forward" and action["method"] == "merge":
-                current = git.run("symbolic-ref", "--short", "-q", "HEAD", check=False)
-                if current.returncode != 0 or current.stdout.strip() != branch:
-                    raise GitError("the checked-out branch changed after planning; nothing was applied")
                 result = git.run(
-                    "merge", "--ff-only", f"refs/remotes/{remote}/{upstream_branch}", check=False
+                    "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore",
+                    action["to"], check=False,
                 )
                 if result.returncode != 0:
                     detail = one_line(result.stderr or result.stdout)
@@ -1327,15 +1533,15 @@ def apply_sync_actions(
             elif action["kind"] in ("fast-forward", "reset-rewritten"):
                 if action["kind"] == "reset-rewritten":
                     action["archive_ref"] = archive_tip(git, branch, action["from"])
-                git.run("update-ref", ref, action["to"], action["from"])
+                git.run("update-ref", "--no-deref", ref, action["to"], action["from"])
             elif action["kind"] == "rebase":
-                current = git.run("symbolic-ref", "--short", "-q", "HEAD", check=False)
-                if current.returncode != 0 or current.stdout.strip() != branch:
-                    raise GitError("the checked-out branch changed after planning; nothing was applied")
+                ignored = ignored_rebase_collision(git, action["to"], action["from"])
+                if ignored:
+                    raise GitError(f"rebase would risk overwriting ignored file {ignored!r}")
                 action["archive_ref"] = archive_tip(git, branch, action["from"])
                 rebase = git.run(
-                    "rebase",
-                    f"refs/remotes/{remote}/{upstream_branch}",
+                    "rebase", "--no-autostash", "--no-update-refs", "--no-fork-point",
+                    action["to"],
                     check=False,
                     extra_env={
                         "GIT_EDITOR": "true",
@@ -1351,17 +1557,13 @@ def apply_sync_actions(
                         ).stdout.splitlines()
                         if line
                     ]
-                    aborted = git.run("rebase", "--abort", check=False)
                     detail = one_line(rebase.stderr or rebase.stdout)
+                    if operation_in_progress(git) != "rebase":
+                        raise GitError(
+                            "rebase failed and left no rebase in progress; nothing to abort: " + detail
+                        )
+                    aborted = git.run("rebase", "--abort", check=False)
                     if aborted.returncode != 0:
-                        if operation_in_progress(git) is None:
-                            # The commonest cause is a checkout that never started,
-                            # so --abort has nothing to undo. Telling the user to
-                            # resolve a rebase invites destructive guesswork.
-                            raise GitError(
-                                "rebase failed and left no rebase in progress; nothing to abort: "
-                                + detail
-                            )
                         raise GitError(
                             "rebase failed and --abort also failed; resolve the rebase before retrying: "
                             + detail
@@ -1373,7 +1575,7 @@ def apply_sync_actions(
                 landed = git.run(
                     "merge-base",
                     "--is-ancestor",
-                    f"refs/remotes/{remote}/{upstream_branch}",
+                    action["to"],
                     "HEAD",
                     check=False,
                 )
@@ -1386,12 +1588,7 @@ def apply_sync_actions(
             action["status"] = "failed"
             action["error"] = str(error)
             if action["kind"] == "rebase" and action.get("archive_ref"):
-                if operation_in_progress(git) is None:
-                    current = git.run("rev-parse", "--verify", "HEAD", check=False)
-                    if current.returncode == 0 and current.stdout.strip() != action["from"]:
-                        restored = git.run("reset", "--hard", action["from"], check=False)
-                        if restored.returncode == 0:
-                            action["error"] += " (branch restored to the archived tip)"
+                action["error"] += f" (original tip archived at {action['archive_ref']})"
                 action["conflicts"] = [
                     line
                     for line in git.run(
@@ -1463,7 +1660,9 @@ def prune_records(snapshot: dict[str, Any], target: str) -> list[dict[str, Any]]
     return records
 
 
-def build_prune_plan(snapshot: dict[str, Any], args: argparse.Namespace) -> list[dict[str, Any]]:
+def build_prune_plan(
+    snapshot: dict[str, Any], args: argparse.Namespace, git: Git
+) -> list[dict[str, Any]]:
     explicit = set(args.branch)
     select_merged = args.merged or not (
         args.merged or args.gone or args.stale_days is not None or explicit
@@ -1487,7 +1686,13 @@ def build_prune_plan(snapshot: dict[str, Any], args: argparse.Namespace) -> list
         name = record["name"]
         if explicit and name not in explicit:
             continue
-        if not explicit and record["protected"]:
+        selected_checkout = next(
+            (worktrees_by_key[key] for key in sorted(delete_keys or ())
+             if worktrees_by_key[key]["branch"] == name),
+            None,
+        )
+        remove_checkout = bool(remove_dirs and record["target"] == "local" and selected_checkout)
+        if not explicit and record["protected"] and not remove_checkout:
             continue
         selected = (
             (explicit and name in explicit)
@@ -1495,7 +1700,7 @@ def build_prune_plan(snapshot: dict[str, Any], args: argparse.Namespace) -> list
             or (args.gone and record.get("status") == "upstream-gone")
             or (args.stale_days is not None and record["stale"])
         )
-        if not selected:
+        if not selected and not remove_checkout:
             continue
 
         blockers = list(record["blockers"])
@@ -1524,24 +1729,13 @@ def build_prune_plan(snapshot: dict[str, Any], args: argparse.Namespace) -> list
             if record["target"] == "local" and record.get("checked_out")
             else None
         )
-        # Removing the checkout itself is a second, deliberate step: only offered
-        # for a local delete, and only for a worktree the user named.
-        remove_checkout = bool(
-            remove_dirs
-            and held_worktree
-            and delete_keys is not None
-            and worktree_key(held_worktree) in delete_keys
-        )
         if remove_checkout:
-            # `git worktree remove` refuses untracked files and is never forced, so
-            # report that at planning time instead of failing halfway through.
-            stats = worktrees_by_key.get(worktree_key(held_worktree)) or {}
-            untracked = int((stats.get("dirty") or {}).get("untracked") or 0)
-            if untracked:
-                blockers.append(
-                    f"worktree at {held_worktree} has {untracked} untracked file(s); "
-                    "remove them or drop --remove-worktree-dir"
-                )
+            held_worktree = selected_checkout["path"]
+            if not selected:
+                blockers.append("branch does not match the prune selection")
+            reason = worktree_removal_blocker(git, selected_checkout)
+            if reason:
+                blockers.append(reason)
         plan.append(
             {
                 "target": record["target"],
@@ -1554,6 +1748,7 @@ def build_prune_plan(snapshot: dict[str, Any], args: argparse.Namespace) -> list
                 "action": "delete" if not blockers else "skip",
                 "archive_ref": record.get("archive_ref") or archive_ref(name, record["sha"]),
                 "worktree": held_worktree,
+                "checked_out": record["checked_out"],
                 "remove_worktree_dir": remove_checkout,
             }
         )
@@ -1573,11 +1768,18 @@ def build_prune_plan(snapshot: dict[str, Any], args: argparse.Namespace) -> list
                     "archive_ref": None,
                 }
             )
+    blocked_removals = {
+        item["name"] for item in plan if item.get("remove_worktree_dir") and item["blockers"]
+    }
+    for item in plan:
+        if item["target"] == "remote" and item["name"] in blocked_removals:
+            item["action"] = "skip"
+            item["blockers"].append("local worktree removal is blocked")
     plan.sort(key=lambda item: (item["target"], item["name"]))
     return plan
 
 
-def detach_worktree(path: str, sha: str) -> bool:
+def detach_worktree(path: str, name: str, sha: str) -> bool:
     """Point a worktree HEAD straight at ``sha`` without touching its files.
 
     ``git update-ref -d`` happily deletes a branch that a linked worktree has
@@ -1590,6 +1792,8 @@ def detach_worktree(path: str, sha: str) -> bool:
     if not path or not Path(path).is_dir():
         return False
     probe = Git(Path(path))
+    if current_branch(probe) != name or probe.out("rev-parse", "--verify", "HEAD") != sha:
+        raise GitError(f"worktree at {path} changed after planning")
     result = probe.run("update-ref", "--no-deref", "HEAD", sha, check=False)
     if result.returncode != 0:
         detail = one_line(result.stderr or result.stdout)
@@ -1599,9 +1803,48 @@ def detach_worktree(path: str, sha: str) -> bool:
     return True
 
 
-def reattach_worktree(path: str, name: str) -> None:
+def reattach_worktree(path: str, name: str, sha: str) -> bool:
     """Best-effort rollback of :func:`detach_worktree` after a failed delete."""
-    Git(Path(path)).run("symbolic-ref", "HEAD", f"refs/heads/{name}", check=False)
+    probe = Git(Path(path))
+    try:
+        require_branch_tip(probe, name, sha)
+        if current_branch(probe) is not None or probe.out("rev-parse", "--verify", "HEAD") != sha:
+            return False
+    except GitError:
+        return False
+    return probe.run("symbolic-ref", "HEAD", f"{HEADS_PREFIX}{name}", check=False).returncode == 0
+
+
+def validate_prune_checkout(
+    git: Git, name: str, expected: str | None, *, local: bool, remove: bool
+) -> None:
+    registered = worktrees(git)
+    if current_branch(git) == name or repository_operation(git, registered):
+        raise GitError(f"branch {name} is current or a repository operation started after planning")
+    holders = [
+        item for item in registered
+        if item["branch"] == name and Path(item["path"]).is_dir()
+    ]
+    if not holders and not remove:
+        return
+    if len(holders) != 1 or not expected or not same_path(holders[0]["path"], expected):
+        raise GitError(f"worktrees for branch {name} changed after planning")
+    holder = holders[0]
+    checkout = Git(Path(holder["path"]))
+    common_dir = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    top = checkout.path("rev-parse", "--show-toplevel")
+    if (not same_path(top, holder["path"])
+            or not same_path(checkout.path(*common_dir), git.path(*common_dir))
+            or current_branch(checkout) != name):
+        raise GitError(f"worktree identity changed at {holder['path']}")
+    holder["dirty"] = worktree_dirty(holder["path"])
+    reason = worktree_hold_reason(holder, stash_count(git))
+    if reason:
+        raise GitError(reason)
+    if local and remove:
+        reason = worktree_removal_blocker(git, holder)
+        if reason:
+            raise GitError(reason)
 
 
 def remove_worktree(git: Git, path: str) -> None:
@@ -1612,10 +1855,8 @@ def remove_worktree(git: Git, path: str) -> None:
     user files, it reports the refusal instead.
     """
     if not path or not Path(path).is_dir():
-        # Only a stale record is left. Pruning drops the record, no file is touched.
-        git.run("worktree", "prune", check=False)
-        return
-    result = git.run("worktree", "remove", path, check=False)
+        raise GitError(f"worktree at {path} has no directory to remove")
+    result = git.run("worktree", "remove", "--", path, check=False)
     if result.returncode != 0:
         detail = one_line(result.stderr or result.stdout)
         raise GitError(f"could not remove the worktree at {path}: {detail or 'unknown error'}")
@@ -1625,12 +1866,14 @@ def remove_worktree(git: Git, path: str) -> None:
 
 def delete_local_branch(git: Git, name: str, sha: str, worktree: str | None = None) -> str | None:
     """Delete a local branch, returning the worktree path it was detached from."""
-    detached = worktree if worktree and detach_worktree(worktree, sha) else None
-    result = git.run("update-ref", "-d", f"refs/heads/{name}", sha, check=False)
+    require_branch_tip(git, name, sha)
+    validate_prune_checkout(git, name, worktree, local=True, remove=False)
+    detached = worktree if worktree and detach_worktree(worktree, name, sha) else None
+    result = git.run("update-ref", "--no-deref", "-d", f"{HEADS_PREFIX}{name}", sha, check=False)
     if result.returncode != 0:
-        if detached:
-            reattach_worktree(detached, name)
         detail = one_line(result.stderr or result.stdout)
+        if detached and not reattach_worktree(detached, name, sha):
+            detail += f"; worktree remains detached at {detached}, with tip {sha} archived"
         raise GitError(f"branch {name} moved or could not be deleted: {detail}")
     if git.run("show-ref", "--verify", "--quiet", f"refs/heads/{name}", check=False).returncode == 0:
         raise GitError(f"branch {name} still exists after deletion")
@@ -1639,10 +1882,14 @@ def delete_local_branch(git: Git, name: str, sha: str, worktree: str | None = No
 
 
 def delete_remote_branch(git: Git, remote: str, name: str, sha: str) -> None:
+    check_push_destination(git, remote)
     result = git.run(
         "push",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
         f"--force-with-lease=refs/heads/{name}:{sha}",
         "--delete",
+        "--",
         remote,
         f"refs/heads/{name}",
         check=False,
@@ -1650,14 +1897,16 @@ def delete_remote_branch(git: Git, remote: str, name: str, sha: str) -> None:
     if result.returncode != 0:
         detail = one_line(result.stderr or result.stdout)
         raise GitError(f"remote branch {name} was not deleted (moved or protected): {detail}")
-    remaining = git.run("ls-remote", "--heads", remote, f"refs/heads/{name}", check=False)
+    remaining = git.run("ls-remote", "--heads", "--", remote, f"refs/heads/{name}", check=False)
     if remaining.returncode != 0:
         raise GitError(f"could not verify deletion of {remote}/{name}: {remaining.stderr.strip()}")
     if remaining.stdout.strip():
         raise GitError(f"remote branch {name} still exists after deletion")
     # The branch is gone remotely; drop its local tracking ref so the same clone
     # does not keep reporting a branch it just deleted.
-    git.run("update-ref", "-d", f"refs/remotes/{remote}/{name}", check=False)
+    tracking = f"refs/remotes/{remote}/{name}"
+    if git.run("symbolic-ref", "-q", tracking, check=False).returncode == 1:
+        git.run("update-ref", "--no-deref", "-d", tracking, sha, check=False)
 
 
 def apply_prune_plan(
@@ -1683,11 +1932,23 @@ def apply_prune_plan(
         result["plan"] = plan
         return result
 
+    if any(item["target"] == "remote" and item["action"] == "delete" for item in plan):
+        check_push_destination(repo.git, remote)
+    failed_removals: set[str] = set()
     for item in plan:
         if item["action"] != "delete":
             result["skipped"].append(item)
             continue
+        if item["target"] == "remote" and item["name"] in failed_removals:
+            item["action"] = "skip"
+            item["blockers"].append("local worktree removal failed")
+            result["skipped"].append(item)
+            continue
         try:
+            local = item["target"] == "local"
+            checkout = item.get("worktree") if local else item.get("checked_out")
+            remove = bool(item.get("remove_worktree_dir"))
+            validate_prune_checkout(repo.git, item["name"], checkout, local=local, remove=remove)
             ref = archive_tip(repo.git, item["name"], item["sha"])
             item["archive_ref"] = ref
             if item["target"] == "local":
@@ -1697,6 +1958,8 @@ def apply_prune_plan(
                     # nowhere, so no detach is needed, and a refusal (dirty or
                     # untracked files) leaves the branch in place instead of
                     # leaving a half-done state behind.
+                    require_branch_tip(repo.git, item["name"], item["sha"])
+                    validate_prune_checkout(repo.git, item["name"], checkout, local=True, remove=True)
                     remove_worktree(repo.git, checkout)
                     item["removed_worktree"] = checkout
                     item["detached_worktree"] = delete_local_branch(
@@ -1712,8 +1975,14 @@ def apply_prune_plan(
             result["deleted"].append(item)
             result["archives"].append(ref)
         except GitError as error:
+            if item.get("remove_worktree_dir"):
+                failed_removals.add(item["name"])
             item["action"] = "failed"
             item["error"] = str(error)
+            if item.get("removed_worktree"):
+                item["error"] += f"; worktree removed at {item['removed_worktree']}"
+            if item.get("archive_ref") and ref_exists(repo.git, item["archive_ref"]):
+                item["error"] += f"; tip archived at {item['archive_ref']}"
             result["failed"].append(item)
     return result
 
@@ -1832,6 +2101,8 @@ def cmd_prune(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             raise Refusal(
                 "refusing to delete branches in a shallow clone; pass --allow-shallow to override"
             )
+        if args.target in ("remote", "all"):
+            check_push_destination(repo.git, repo.remote)
     snapshot = build_snapshot(
         repo,
         offline=args.offline,
@@ -1843,8 +2114,8 @@ def cmd_prune(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         worktree_keep=args.keep_worktree,
         worktree_delete=args.delete_worktree,
     )
-    plan = build_prune_plan(snapshot, args)
-    if args.apply and operation_in_progress(repo.git):
+    plan = build_prune_plan(snapshot, args, repo.git)
+    if args.apply and repository_operation(repo.git):
         raise Refusal("a repository operation started after planning; nothing was deleted")
     result = apply_prune_plan(repo, snapshot, plan, apply=args.apply, target=args.target)
     if args.json:
@@ -1897,9 +2168,9 @@ def cmd_sync(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             emit(render_sync(actions, snapshot, apply=False))
         return 0
 
-    if operation_in_progress(repo.git):
+    if repository_operation(repo.git):
         raise Refusal("a repository operation started after planning; nothing was changed")
-    apply_sync_actions(repo, repo.remote, actions)
+    apply_sync_actions(repo, actions)
     post: dict[str, Any] | None = None
     post_error: str | None = None
     try:
@@ -2004,7 +2275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     prune.add_argument(
         "--remove-worktree-dir",
         action="store_true",
-        help="with --delete-worktree, remove the checkout after deleting its branch",
+        help="with --delete-worktree, remove the checkout before deleting its branch",
     )
     prune.add_argument("--apply", action="store_true", help="execute the plan (default: dry run)")
     prune.add_argument("--check-prs", action="store_true", help="ask gh for open PRs; fails closed")
@@ -2047,7 +2318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "restore":
             repo = resolve_repository(args)
-            active = operation_in_progress(repo.git)
+            active = repository_operation(repo.git)
             if active:
                 raise Refusal(f"refusing to create a branch during a {active} operation")
             archives = list_archives(repo.git)
@@ -2061,11 +2332,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             chosen = matches[0]
             target = args.branch or chosen["branch"]
             check_branch_name(repo.git, target)
-            if repo.git.run(
-                "show-ref", "--verify", "--quiet", f"refs/heads/{target}", check=False
-            ).returncode == 0:
+            ref = f"{HEADS_PREFIX}{target}"
+            if ref_exists(repo.git, ref):
                 raise GitError(f"branch {target!r} already exists; choose another --branch")
-            repo.git.run("update-ref", f"refs/heads/{target}", chosen["sha"])
+            repo.git.run("update-ref", "--no-deref", ref, chosen["sha"], "0" * len(chosen["sha"]))
             payload = {
                 "schema": SCHEMA_VERSION,
                 "command": "restore",

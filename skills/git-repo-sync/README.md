@@ -104,19 +104,26 @@ branch back, because detaching never touches them. Only local deletion detaches
 anything, so `--target remote` leaves the checkout exactly as it was. A worktree
 whose directory was removed is a stale record: it holds no branch back and there
 is nothing to detach, so `git worktree prune` clears it separately.
+If a branch is checked out in multiple worktrees, it stays in place.
 
 With several checkouts, decide which ones may be released instead of taking all
 of them: `--keep-worktree <branch-or-path>` protects one that would otherwise be
 pruned, and `--delete-worktree <branch-or-path>` is a whitelist, so every checkout
 it does not name is kept with the reason `not selected by --delete-worktree`. Both
-are repeatable, an unmatched selector is refused, and neither lifts the
-uncommitted-work or stash rule. Adding `--remove-worktree-dir` deletes the named
-checkout's directory after its branch is gone; it never forces, so modified or
-untracked files make it refuse with a `SKIP` and exit 2 while the branch survives.
+are repeatable. A selector must match exactly one checkout. Adding
+`--remove-worktree-dir` removes the named directory after archiving its tip
+and before deleting the branch. Modified, untracked, or ignored files,
+locked worktrees, and nested worktrees prevent removal. The corresponding
+remote branch also stays in place under `--target all` when removal fails.
 
-Remote deletion is lease-checked against the audited tip. If another device
-pushes to that branch after the audit, the delete is rejected instead of
-removing the new work.
+Remote deletion requires a single push URL matching the fetch URL. If the
+branch moves after the audit, its lease blocks deletion. With `--check-prs`,
+the tool checks PRs associated with head branches of the selected GitHub
+remote, including PRs to another repository.
+
+Audit and dry runs fetch branch heads only into remote-tracking refs. Automatic
+sync preserves ignored files in the current checkout and holds local-only
+merge commits for manual handling.
 
 ### Requirements
 
