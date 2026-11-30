@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/skill_labels.py"
+WORKFLOW = ROOT / ".github/workflows/skill-labels.yml"
 COLOR = "1D76DB"
 
 
@@ -110,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
         payload = self._payload()
         store.requests.append(("POST", self.path, payload))
         name = str(payload.get("name", ""))
-        if name in store.labels:
+        if any(existing.casefold() == name.casefold() for existing in store.labels):
             self._send(422, {"message": "Validation Failed", "errors": [{"code": "already_exists", "field": "name"}]})
             return
         if len(name) > 50:
@@ -133,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
         new_name = payload.get("new_name")
         if new_name is not None:
             new_name = str(new_name)
-            if new_name in store.labels and new_name != name:
+            if any(existing != name and existing.casefold() == new_name.casefold() for existing in store.labels):
                 self._send(422, {"message": "Validation Failed", "errors": [{"code": "already_exists", "field": "name"}]})
                 return
             # The label keeps its id, exactly like GitHub's rename.
@@ -203,8 +205,10 @@ class SkillLabelTests(unittest.TestCase):
         self.git("config", "commit.gpgsign", "false")
         self.git("config", "core.hooksPath", os.devnull)
 
-    def git(self, *args: str) -> None:
-        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, text=True)
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=self.root, check=True, capture_output=True, text=True
+        ).stdout.strip()
 
     def run_tool(self, *args: str, token: str | None = "test-token") -> subprocess.CompletedProcess:
         environment = {
@@ -231,6 +235,59 @@ class SkillLabelTests(unittest.TestCase):
             env=environment,
             timeout=120,
         )
+
+    def run_workflow_step(
+        self, *, event="push", ref="refs/heads/main", current=None, checkpoint="",
+        base="", apply=False, prune=False, missing=None,
+    ) -> subprocess.CompletedProcess:
+        # Exercise the shell block GitHub runs with real Git and the same label
+        # HTTP server as the direct CLI tests. Stub only GitHub Actions metadata.
+        body = WORKFLOW.read_text(encoding="utf-8").split("        run: |\n", 1)[1]
+        block = body.split("\n      - name:", 1)[0]
+        script = "\n".join(line[10:] for line in block.splitlines())
+        with tempfile.TemporaryDirectory(prefix="skill-workflow-path-") as directory:
+            helpers = Path(directory)
+            bash = shutil.which("bash")
+            for command, executable in (("git", shutil.which("git")), ("python3", sys.executable)):
+                if command != missing:
+                    (helpers / command).symlink_to(executable)
+            if missing != "gh":
+                fake_gh = helpers / "gh"
+                fake_gh.write_text(
+                    f"#!{bash}\n"
+                    'case "$2" in\n'
+                    '  repos/owner/repo/git/ref/heads/main) printf "%s\\n" "$CURRENT_HEAD" ;;\n'
+                    '  repos/owner/repo/actions/workflows/skill-labels.yml/runs) printf "%s\\n" "$CHECKPOINT" ;;\n'
+                    '  *) exit 2 ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                fake_gh.chmod(0o755)
+            scripts = self.root / "scripts"
+            scripts.mkdir(exist_ok=True)
+            shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
+            return subprocess.run(
+                [bash, "-c", script],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": directory,
+                    "GITHUB_API_URL": self.api_url,
+                    "GITHUB_TOKEN": "test-token",
+                    "GITHUB_REPOSITORY": "owner/repo",
+                    "RUNNER_TEMP": directory,
+                    "EVENT_NAME": event,
+                    "GITHUB_REF": ref,
+                    "DEFAULT_BRANCH": "main",
+                    "INPUT_APPLY": str(apply).lower(),
+                    "INPUT_PRUNE": str(prune).lower(),
+                    "INPUT_BASE": base,
+                    "CURRENT_HEAD": self.git("rev-parse", "HEAD") if current is None else current,
+                    "CHECKPOINT": checkpoint,
+                },
+                timeout=120,
+            )
 
     def test_creates_missing_labels_and_is_idempotent(self) -> None:
         self.write_skill("alpha")
@@ -312,6 +369,11 @@ class SkillLabelTests(unittest.TestCase):
         self.git("commit", "-qm", "rename to new-name")
         self.store.seed("old-name", issues=(21,))
 
+        rejected = self.run_tool("--apply", "--prune", "--base", "side")
+        self.assertEqual(rejected.returncode, 1, rejected.stdout)
+        self.assertEqual(self.store.requests, [])
+        self.assertEqual(self.store.issue_labels(21), ["old-name"])
+
         result = self.run_tool("--apply", "--base", "side")
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -352,6 +414,191 @@ class SkillLabelTests(unittest.TestCase):
         self.assertIn("already uses that name", result.stderr)
         self.assertEqual(self.store.mutations(), [])
         self.assertEqual(self.store.issue_labels(3), ["old-skill"])
+
+    def commit_skill_rename(self, *, reuse_old_name: bool = False) -> None:
+        self.write_skill("old", "stable")
+        self.init_repo()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "old Skill")
+        (self.root / "skills/old/SKILL.md").unlink()
+        (self.root / "skills/old").rmdir()
+        self.write_skill("new", "stable")
+        if reuse_old_name:
+            self.write_skill("old", "replacement")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "renamed Skill")
+
+    def test_detected_and_explicit_collisions_preserve_associations_under_prune(self) -> None:
+        self.commit_skill_rename()
+        self.store.seed("Old", issues=(1,))
+        self.store.seed("New", issues=(2,))
+        self.store.seed("gone", issues=(3,))
+        for rename in [("--base", "HEAD^"), ("--rename", "old=new")]:
+            with self.subTest(rename=rename):
+                result = self.run_tool("--apply", "--prune", *rename)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("already uses that name", result.stderr)
+                self.assertEqual(self.store.mutations(), [])
+                self.assertEqual(self.store.issue_labels(1), ["Old"])
+                self.assertEqual(self.store.issue_labels(2), ["New"])
+                self.assertEqual(self.store.issue_labels(3), ["gone"])
+
+    def test_detected_and_explicit_case_alias_renames_are_safe_to_retry(self) -> None:
+        self.commit_skill_rename()
+        for rename in [("--base", "HEAD^"), ("--rename", "old=new")]:
+            with self.subTest(rename=rename):
+                self.server.store = Store()
+                self.store.seed("Old", issues=(1,))
+                result = self.run_tool("--apply", "--prune", *rename)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.store.issue_labels(1), ["new"])
+                self.assertEqual([entry[0] for entry in self.store.mutations()], ["PATCH"])
+                self.store.requests.clear()
+                again = self.run_tool("--apply", "--prune", *rename)
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertEqual(self.store.mutations(), [])
+
+    def test_reused_historical_name_requires_manual_resolution(self) -> None:
+        self.commit_skill_rename(reuse_old_name=True)
+        self.store.seed("old", issues=(1,))
+        result = self.run_tool("--apply", "--prune", "--base", "HEAD^")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("still uses", result.stderr)
+        self.assertEqual(self.store.mutations(), [])
+        self.assertEqual(self.store.issue_labels(1), ["old"])
+
+    def test_historical_duplicate_id_rejected_before_api_access(self) -> None:
+        self.write_skill("old", "stable")
+        self.write_skill("duplicate", "stable")
+        self.init_repo()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "ambiguous historical IDs")
+        (self.root / "skills/duplicate/SKILL.md").unlink()
+        (self.root / "skills/duplicate").rmdir()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "remove duplicate")
+        self.store.seed("duplicate", issues=(1,))
+
+        result = self.run_tool("--apply", "--prune", "--base", "HEAD^")
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("already used by", result.stderr)
+        self.assertEqual(self.store.requests, [])
+        self.assertEqual(self.store.issue_labels(1), ["duplicate"])
+
+    def test_incomplete_or_aliased_skill_tree_is_rejected_before_api_access(self) -> None:
+        self.write_skill("live")
+        self.store.seed("unreadable", issues=(7,))
+        broken = self.write_skill("unreadable")
+        broken.unlink()
+        for representation in ("missing", "directory", "symlink"):
+            with self.subTest(representation=representation):
+                if representation == "directory":
+                    broken.mkdir()
+                if representation == "symlink":
+                    broken.symlink_to(self.root / "skills/live/SKILL.md")
+                result = self.run_tool("--apply", "--prune")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(self.store.requests, [])
+                self.assertEqual(self.store.issue_labels(7), ["unreadable"])
+                if representation == "directory":
+                    broken.rmdir()
+
+    def test_prune_keeps_labels_whose_description_names_another_skill(self) -> None:
+        self.write_skill("live")
+        self.store.seed("live")
+        self.store.seed("external", description="Issues related to the live Skill.", issues=(13,))
+
+        result = self.run_tool("--apply", "--prune")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.store.mutations(), [])
+        self.assertEqual(self.store.issue_labels(13), ["external"])
+
+    def test_check_and_apply_cannot_be_combined(self) -> None:
+        self.write_skill("live")
+        self.store.seed("orphan", issues=(1,))
+
+        result = self.run_tool("--check", "--apply", "--prune")
+
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.store.requests, [])
+        self.assertEqual(self.store.issue_labels(1), ["orphan"])
+
+    def test_workflow_recovers_missed_rename_and_can_be_replayed(self) -> None:
+        self.commit_skill_rename()
+        checkpoint = self.git("rev-parse", "HEAD^")
+        workflow_path = self.root / WORKFLOW.relative_to(ROOT)
+        workflow_path.parent.mkdir(parents=True)
+        shutil.copyfile(WORKFLOW, workflow_path)
+        self.git("add", ".github")
+        self.git("commit", "-qm", "add workflow")
+
+        for prior_success in (checkpoint, ""):
+            with self.subTest(first_run=not prior_success):
+                if not prior_success:
+                    # Introduce the workflow in the same commit as the Skill
+                    # rename so the initial checkpoint predates the rename.
+                    self.git("reset", "--soft", checkpoint)
+                    self.git("commit", "-qm", "add workflow and rename Skill")
+                self.git("commit", "--allow-empty", "-qm", "subsequent push")
+                self.server.store = Store()
+                self.store.seed("Old", issues=(1,))
+                first = self.run_workflow_step(checkpoint=prior_success)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                self.assertEqual(self.store.issue_labels(1), ["new"])
+                self.assertEqual([entry[0] for entry in self.store.mutations()], ["PATCH"])
+                self.store.requests.clear()
+                retry = self.run_workflow_step(checkpoint=prior_success)
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertEqual(self.store.mutations(), [])
+
+    def test_workflow_recovers_a_partially_applied_intermediate_rename(self) -> None:
+        self.commit_skill_rename()
+        checkpoint = self.git("rev-parse", "HEAD^")
+        self.store.seed("new", issues=(1,))
+        self.store.seed("gone", issues=(2,))
+        (self.root / "skills/new/SKILL.md").unlink()
+        (self.root / "skills/new").rmdir()
+        self.write_skill("final", "stable")
+        self.git("add", "skills")
+        self.git("commit", "-qm", "rename again after failed workflow")
+
+        # Manual prune uses the same history as the automatic run. Preview
+        # leaves both issue associations in place before the operator applies it.
+        preview = self.run_workflow_step(event="workflow_dispatch", prune=True, checkpoint=checkpoint)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(self.store.mutations(), [])
+        repaired = self.run_workflow_step(event="workflow_dispatch", prune=True, apply=True, checkpoint=checkpoint)
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertEqual(self.store.issue_labels(1), ["final"])
+        self.assertEqual(self.store.issue_labels(2), [])
+        self.assertEqual([entry[0] for entry in self.store.mutations()], ["PATCH", "DELETE"])
+        self.store.requests.clear()
+        repeated = self.run_workflow_step(checkpoint=checkpoint)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(self.store.mutations(), [])
+
+    def test_workflow_does_not_mutate_on_invalid_input_or_missing_tools(self) -> None:
+        self.commit_skill_rename()
+        self.store.seed("old", issues=(1,))
+        self.store.seed("gone", issues=(2,))
+        attempts = (
+            {"current": "stale"}, {"missing": "git"}, {"missing": "gh"}, {"missing": "python3"},
+            {"checkpoint": "unknown-commit"},
+            {"event": "workflow_dispatch", "ref": "refs/heads/other", "apply": True},
+            {"event": "workflow_dispatch", "apply": True, "base": "unknown-commit"},
+        )
+        for attempt in attempts:
+            with self.subTest(attempt=attempt):
+                result = self.run_workflow_step(prune=True, **attempt)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(self.store.requests, [])
+                self.assertEqual(self.store.issue_labels(1), ["old"])
+                self.assertEqual(self.store.issue_labels(2), ["gone"])
+        preview = self.run_workflow_step(event="workflow_dispatch", ref="refs/heads/other", prune=True, missing="gh")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(self.store.mutations(), [])
 
     def test_removed_skill_label_is_kept_until_prune(self) -> None:
         self.write_skill("live-skill")
@@ -398,6 +645,18 @@ class SkillLabelTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("already used by", result.stderr)
         self.assertEqual(self.store.requests, [])
+
+    def test_unscoped_or_nested_sync_id_does_not_authorize_prune(self) -> None:
+        skill = self.write_skill("live")
+        text = skill.read_text(encoding="utf-8")
+        self.store.seed("gone", issues=(1,))
+        for misplaced in ('sync_id: "live"\nmetadata:\n', 'metadata:\n  other:\n    sync_id: "live"\n'):
+            with self.subTest(misplaced=misplaced):
+                skill.write_text(text.replace('metadata:\n  sync_id: "live"\n', misplaced), encoding="utf-8")
+                result = self.run_tool("--apply", "--prune")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(self.store.requests, [])
+                self.assertEqual(self.store.issue_labels(1), ["gone"])
 
     def test_matching_label_is_adopted_and_normalized_only_on_request(self) -> None:
         self.write_skill("demo")

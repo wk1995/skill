@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -31,7 +32,6 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parent.parent
 LABEL_COLOR = "1D76DB"
 LABEL_DESCRIPTION = "Issues related to the {name} Skill."
-MANAGED_DESCRIPTION = re.compile(r"^Issues related to the .+ Skill\.$")
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 MAX_LABEL_NAME = 50
 API_VERSION = "2022-11-28"
@@ -60,20 +60,37 @@ def is_ancestor(root: Path, revision: str) -> bool:
         capture_output=True,
         text=True,
     )
+    if result.returncode not in (0, 1):
+        raise RuntimeError(result.stderr.strip() or "cannot verify the Skill rename base")
     return result.returncode == 0
 
 
 def parse_frontmatter(content: str, origin: str) -> dict[str, str]:
     match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", content, re.DOTALL)
     require(match is not None, f"{origin}: missing YAML frontmatter")
-    values: dict[str, str] = {}
-    for line in match.group(1).splitlines():
-        scalar = re.match(r"^[ \t]*(name|sync_id):[ \t]*[\"']?([^\"'\n]+?)[\"']?[ \t]*$", line)
-        if scalar is None:
+    lines = match[1].splitlines()
+    mappings = [index for index, line in enumerate(lines) if line.startswith("metadata:")]
+    require(len(mappings) == 1, f"{origin}: expected one metadata mapping")
+    start = mappings[0]
+    require(re.fullmatch(r"metadata:\s*(?:#.*)?", lines[start]), f"{origin}: expected block-style metadata")
+    block: list[str] = []
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        key, value = scalar.group(1), scalar.group(2).strip()
-        require(key not in values, f"{origin}: duplicate metadata.{key}")
-        values[key] = value
+        if not line.startswith(" "):
+            break
+        block.append(line)
+    require(block, f"{origin}: empty metadata mapping")
+    indent = min(len(line) - len(line.lstrip(" ")) for line in block)
+    direct = [line[indent:] for line in block if not line[indent].isspace()]
+
+    values: dict[str, str] = {}
+    for key, entries in (("name", lines), ("sync_id", direct)):
+        fields = [line.partition(":")[2].strip() for line in entries if line.startswith(f"{key}:")]
+        require(len(fields) == 1, f"{origin}: expected one {key} field")
+        scalar = re.fullmatch(r'''(?:"([a-z0-9-]+)"|'([a-z0-9-]+)'|([a-z0-9-]+))''', fields[0])
+        require(scalar, f"{origin}: {key} must be a Skill name or sync_id")
+        values[key] = next(value for value in scalar.groups() if value is not None)
     return values
 
 
@@ -85,6 +102,7 @@ class Skill:
 
 def load_skill(name: str, content: str, origin: str) -> Skill:
     values = parse_frontmatter(content, origin)
+    require(SKILL_NAME.fullmatch(name) is not None, f"{origin}: invalid Skill name {name!r}")
     require(values.get("name") == name, f"{origin}: name must match its directory ({name})")
     sync_id = values.get("sync_id", "")
     require(sync_id != "", f"{origin}: metadata.sync_id is required")
@@ -95,12 +113,33 @@ def load_skill(name: str, content: str, origin: str) -> Skill:
     return Skill(name, sync_id)
 
 
-def load_skills(root: Path) -> dict[str, Skill]:
+def index_skills(entries: list[Skill], source: str) -> dict[str, Skill]:
     skills: dict[str, Skill] = {}
     owners: dict[str, str] = {}
-    for path in sorted((root / "skills").glob("*/SKILL.md")):
-        name = path.parent.name
+    for skill in entries:
+        require(
+            skill.sync_id not in owners,
+            f"{source}: metadata.sync_id {skill.sync_id!r} for {skill.name!r} "
+            f"is already used by {owners.get(skill.sync_id)!r}",
+        )
+        owners[skill.sync_id] = skill.name
+        skills[skill.name] = skill
+    return skills
+
+
+def load_skills(root: Path) -> dict[str, Skill]:
+    directory = root / "skills"
+    require(not directory.is_symlink(), f"{directory}: Skill tree must not be a symlink")
+    entries: list[Skill] = []
+    for skill_dir in sorted(directory.iterdir()):
+        mode = skill_dir.lstat().st_mode
+        require(not stat.S_ISLNK(mode), f"{skill_dir}: Skill directory must not be a symlink")
+        if not stat.S_ISDIR(mode):
+            continue
+        name = skill_dir.name
+        path = skill_dir / "SKILL.md"
         origin = path.relative_to(root).as_posix()
+        require(not path.is_symlink() and path.is_file(), f"{origin}: expected a regular SKILL.md file")
         # Only a current Skill needs a usable label name; a historical name read
         # from --base only locates an existing label.
         require(
@@ -108,41 +147,52 @@ def load_skills(root: Path) -> dict[str, Skill]:
             f"{origin}: Skill name is {len(name)} characters, "
             f"but GitHub rejects label names longer than {MAX_LABEL_NAME}",
         )
-        skill = load_skill(name, path.read_text(encoding="utf-8"), origin)
-        require(
-            skill.sync_id not in owners,
-            f"{origin}: metadata.sync_id {skill.sync_id!r} is already used by {owners.get(skill.sync_id)}",
-        )
-        owners[skill.sync_id] = origin
-        skills[name] = skill
+        entries.append(load_skill(name, path.read_text(encoding="utf-8"), origin))
     require(
-        bool(skills),
+        bool(entries),
         f"{root}/skills contains no Skill; refusing to reconcile labels from an empty tree",
     )
-    return skills
+    return index_skills(entries, str(directory))
 
 
 def load_skills_at(root: Path, revision: str) -> dict[str, Skill]:
     """Read the Skills that existed at ``revision`` so renames survive a missed run."""
-    skills: dict[str, Skill] = {}
-    listing = git(root, "ls-tree", "-r", "--name-only", revision, "--", "skills")
-    for line in listing.splitlines():
-        parts = PurePosixPath(line).parts
-        if len(parts) != 3 or parts[0] != "skills" or parts[2] != "SKILL.md":
+    paths: dict[str, str] = {}
+    listing = git(root, "ls-tree", "-rtz", revision, "--", "skills")
+    for entry in listing.split("\0"):
+        if not entry:
             continue
-        content = git(root, "show", f"{revision}:{line}")
-        skills[parts[1]] = load_skill(parts[1], content, f"{revision}:{line}")
-    return skills
+        header, _, path = entry.partition("\t")
+        mode, _, _ = header.split()
+        paths[path] = mode
+    require(paths.get("skills", "040000") == "040000", f"{revision}:skills is not a directory")
+    entries: list[Skill] = []
+    for path, mode in paths.items():
+        parts = PurePosixPath(path).parts
+        if len(parts) != 2:
+            continue
+        require(mode in {"040000", "100644", "100755"}, f"{revision}:{path}: invalid Skill tree entry")
+        if mode != "040000":
+            continue
+        skill_path = f"{path}/SKILL.md"
+        origin = f"{revision}:{skill_path}"
+        require(paths.get(skill_path) in {"100644", "100755"}, f"{origin}: expected a regular SKILL.md file")
+        entries.append(load_skill(parts[1], git(root, "show", origin), origin))
+    return index_skills(entries, revision)
 
 
-def renamed_skills(before: dict[str, Skill], after: dict[str, Skill]) -> list[tuple[str, str]]:
-    """Return (old name, new name) pairs whose immutable sync_id survived a name change."""
-    previous = {skill.sync_id: skill.name for skill in before.values()}
-    pairs: list[tuple[str, str]] = []
-    for skill in after.values():
-        old = previous.get(skill.sync_id)
-        if old is not None and old != skill.name:
-            pairs.append((old, skill.name))
+def renamed_skills(root: Path, base: str, after: dict[str, Skill]) -> list[tuple[str, str]]:
+    """Find prior names, including names a partially applied push may have used."""
+    revisions = git(
+        root, "rev-list", "--first-parent", "--ancestry-path", f"{base}..HEAD", "--", "skills"
+    ).splitlines()
+    current = {skill.sync_id: skill.name for skill in after.values()}
+    pairs: set[tuple[str, str]] = set()
+    for revision in [base, *revisions]:
+        for old in load_skills_at(root, revision).values():
+            new = current.get(old.sync_id)
+            if new is not None and old.name != new:
+                pairs.add((old.name, new))
     return sorted(pairs)
 
 
@@ -172,7 +222,7 @@ def description_for(name: str) -> str:
 
 
 def is_managed(label: Label) -> bool:
-    return MANAGED_DESCRIPTION.match(label.description or "") is not None
+    return label.description.casefold() == description_for(label.name).casefold()
 
 
 def build_plan(
@@ -192,84 +242,61 @@ def build_plan(
             return name
         return folded_desired.get(name.casefold())
 
-    # Labels are ours when their description matches the template or when their
-    # name is a Skill name in different letter case. Everything else is untouched.
+    # The description identifies orphans. A current or historical Skill name
+    # also identifies the matching label, even with a custom description.
     managed = {name for name, label in labels.items() if is_managed(label) or canonical(name) is not None}
     orphans = sorted(name for name in managed if canonical(name) is None)
 
-    notes: list[str] = []
-    pairs: list[tuple[str, str]] = []
-    folded_labels = {name.casefold() for name in labels}
-    for name in sorted(labels):
-        target = canonical(name)
-        if target is not None and target != name:
-            pairs.append((name, target))
-    for old, new in detected:
-        if old not in labels:
-            notes.append(f"skip rename {old} -> {new}: label {old!r} does not exist; it will be created")
-            continue
-        if new.casefold() in folded_labels:
-            notes.append(f"skip rename {old} -> {new}: a label with that name already exists")
-            continue
-        if old in desired:
-            notes.append(f"skip rename {old} -> {new}: another Skill still uses the name {old!r}")
-            continue
-        pairs.append((old, new))
-    pairs.extend(requested)
+    folded_labels: dict[str, str] = {}
+    for name in labels:
+        key = name.casefold()
+        require(key not in folded_labels, f"multiple remote labels use the name {name!r}")
+        folded_labels[key] = name
 
+    notes: list[str] = []
     queued: dict[str, str] = {}
-    for old, new in pairs:
-        require(old in labels, f"cannot rename label {old!r}: it does not exist")
-        require(old in managed, f"refusing to rename label {old!r}: it is not managed by this tool")
+
+    def queue_rename(old: str, new: str) -> None:
+        occupant = folded_labels.get(new.casefold())
         require(
-            old not in desired,
-            f"cannot rename label {old!r}: a Skill still uses that name; "
-            "rename one of the exchanged labels manually first",
+            canonical(old) in (None, new),
+            f"cannot rename label {old!r} to {new!r}: another Skill still uses that name; "
+            "resolve the label ownership manually",
         )
-        require(new in desired, f"cannot rename label {old!r} to {new!r}: no Skill uses that name")
-        require(old not in queued, f"cannot rename label {old!r} twice")
+        require(
+            occupant in (None, old),
+            f"cannot rename label {old!r} to {new!r}: label {occupant!r} already uses that name; "
+            "resolve the conflict before applying any changes",
+        )
+        if old == new or queued.get(old) == new:
+            return
+        require(old not in queued, f"cannot rename label {old!r} to two different names")
         require(new not in queued.values(), f"cannot rename two labels to {new!r}")
         queued[old] = new
 
-    # A rename source is not desired any more, but it must survive until it has
-    # been renamed; deleting it first would discard every issue association.
-    orphans = [name for name in orphans if name not in queued]
-    deletion_set = set(orphans) if prune else set()
-    occupied = set(labels) - deletion_set
-    for old, new in sorted(queued.items()):
-        if new not in occupied or new in queued:
+    for previous, new in detected:
+        old = folded_labels.get(previous.casefold())
+        if old is not None:
+            queue_rename(old, new)
+    for source, new in requested:
+        require(new in desired, f"cannot rename label {source!r} to {new!r}: no Skill uses that name")
+        old = folded_labels.get(source.casefold())
+        if old is None:
+            require(new.casefold() in folded_labels, f"cannot rename label {source!r}: it does not exist")
             continue
-        if new in orphans:
-            raise ValueError(
-                f"cannot rename label {old!r} to {new!r}: the orphan label {new!r} still uses "
-                "that name; rerun with --prune to delete it first"
-            )
-        raise ValueError(
-            f"cannot rename label {old!r} to {new!r}: a label already uses that name; "
-            "resolve the duplicate manually"
-        )
-
-    ordered: list[tuple[str, str]] = []
-    pending = dict(queued)
-    while pending:
-        ready = sorted(old for old, new in pending.items() if new not in occupied)
-        require(
-            bool(ready),
-            "cannot order the label renames without freeing a name first: "
-            + ", ".join(f"{old} -> {new}" for old, new in sorted(pending.items()))
-            + "; rename one of those labels manually",
-        )
-        old = ready[0]
-        new = pending.pop(old)
-        ordered.append((old, new))
-        occupied.discard(old)
-        occupied.add(new)
-
-    creates = [desired[name] for name in sorted(desired) if name not in occupied]
+        require(old in managed or old in queued, f"refusing to rename label {old!r}: it is not managed by this tool")
+        queue_rename(old, new)
+    for name in sorted(labels):
+        target = canonical(name)
+        if target is not None and target != name:
+            queue_rename(name, target)
 
     projected = dict(labels)
+    ordered = sorted(queued.items())
     for old, new in ordered:
         projected[new] = replace(projected.pop(old), name=new)
+    creates = [desired[name] for name in sorted(desired) if name not in projected]
+    orphans = [name for name in orphans if name not in queued]
 
     updated: list[tuple[str, str]] = []
     renamed_into = {new for _, new in ordered}
@@ -290,11 +317,11 @@ def build_plan(
             notes.append(f"{name}: {'; '.join(reasons)}; rerun with --normalize to rewrite it")
 
     return Plan(
-        deletions=sorted(deletion_set),
+        deletions=orphans if prune else [],
         renames=ordered,
         creates=creates,
         updates=updated,
-        orphans=[name for name in orphans if name not in deletion_set],
+        orphans=[] if prune else orphans,
         notes=notes,
         total=len(desired),
     )
@@ -302,14 +329,14 @@ def build_plan(
 
 def describe(plan: Plan) -> list[str]:
     lines: list[str] = []
-    for name in plan.deletions:
-        lines.append(f"DELETE   {name} (no Skill uses this label; --prune)")
     for old, new in plan.renames:
         lines.append(f"RENAME   {old} -> {new} (issue associations are preserved)")
     for skill in plan.creates:
         lines.append(f"CREATE   {skill.name}")
     for name, reason in plan.updates:
         lines.append(f"UPDATE   {name}: {reason}")
+    for name in plan.deletions:
+        lines.append(f"DELETE   {name} (no Skill uses this label; --prune)")
     for name in plan.orphans:
         lines.append(f"KEEP     {name} (no Skill uses this label; rerun with --prune to delete)")
     for note in plan.notes:
@@ -367,9 +394,13 @@ class GitHub:
             payload, headers = self.request(
                 "GET", f"/repos/{self.repository}/labels?per_page={self.per_page}&page={page}"
             )
-            for item in payload or []:
-                labels[item["name"]] = Label(
-                    name=item["name"],
+            require(isinstance(payload, list), "GitHub did not return a label list")
+            for item in payload:
+                require(isinstance(item, dict) and isinstance(item.get("name"), str), "GitHub returned an invalid label")
+                name = item["name"]
+                require(name and name not in labels, f"GitHub returned an empty or duplicate label name: {name!r}")
+                labels[name] = Label(
+                    name=name,
                     color=str(item.get("color", "")),
                     description=str(item.get("description") or ""),
                 )
@@ -411,14 +442,14 @@ class GitHub:
 
 
 def apply_plan(api: GitHub, plan: Plan) -> None:
-    for name in plan.deletions:
-        api.delete(name)
     for old, new in plan.renames:
         api.rename(old, new)
     for skill in plan.creates:
         api.create(skill)
     for name, _ in plan.updates:
         api.update(name)
+    for name in plan.deletions:
+        api.delete(name)
 
 
 def resolve_repository(value: str | None) -> str:
@@ -435,8 +466,9 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root to read Skills from")
     parser.add_argument("--base", default="", help="commit before the change; enables Skill rename detection")
     parser.add_argument("--rename", action="append", default=[], metavar="OLD=NEW", help="extra label rename to apply")
-    parser.add_argument("--apply", action="store_true", help="perform the planned changes instead of only printing them")
-    parser.add_argument("--check", action="store_true", help="exit non-zero when the labels are not already in sync")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="perform the planned changes instead of only printing them")
+    mode.add_argument("--check", action="store_true", help="exit non-zero when the labels are not already in sync")
     parser.add_argument("--prune", action="store_true", help="delete labels whose Skill no longer exists")
     parser.add_argument("--normalize", action="store_true", help="rewrite color and description drift on managed labels")
     parser.add_argument("--repository", default=None, help="owner/name; defaults to GITHUB_REPOSITORY")
@@ -452,10 +484,11 @@ def main() -> int:
 
         rename_pairs: list[tuple[str, str]] = []
         if args.base:
-            git(root, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}")
-            if is_ancestor(root, args.base):
-                rename_pairs = list(renamed_skills(load_skills_at(root, args.base), desired))
+            base = git(root, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}").strip()
+            if is_ancestor(root, base):
+                rename_pairs = renamed_skills(root, base, desired)
             else:
+                require(not args.prune, "cannot plan --prune with a base that is not an ancestor of HEAD")
                 print(
                     f"NOTE     --base {args.base} is not an ancestor of HEAD; "
                     "Skill rename detection is skipped"

@@ -35,9 +35,8 @@ so the association survives. The difference was measured on this repository:
 
 `metadata.sync_id` is what makes a rename detectable. `AGENTS.md` declares it
 immutable, and `scripts/version_guard.py` rejects a changed `sync_id` for a Skill
-that still exists. The tool reads the Skills at the push's previous commit and
-compares `sync_id` values, so a name change is classified as a rename, while a
-removal plus an unrelated addition stays a removal plus an addition.
+that still exists. The tool compares `sync_id` values in the current and baseline
+Skill trees to distinguish renames from unrelated removals and additions.
 
 ```text
 old push:  skills/old-name/SKILL.md   metadata.sync_id: stable-id
@@ -47,21 +46,27 @@ new push:  skills/new-name/SKILL.md   metadata.sync_id: stable-id
 
 ## Running It
 
-The workflow runs on every push to `main` that touches `skills/`, and it is
-read-only on branches. It plans the complete set of changes before the first
-mutation, so a rejected plan changes nothing.
+The workflow reconciles on pushes to the repository's default branch. It uses
+the last successful apply as the baseline so a failed or skipped run
+can be recovered on the next push. Before the first successful run, the baseline
+is the parent of the commit that introduced the workflow. Manual runs preview
+changes by default and use the same baseline on the default branch unless an
+operator supplies a different one. Applying a plan requires the current
+default-branch revision. The CLI looks for intermediate names when a previous
+run may have partially applied a rename and plans the complete set of changes
+before the first label mutation.
 
 ```bash
 # What would change against the live repository
 python3 scripts/skill_labels.py --repository wk1995/skill --check
 
 # Merge-time behaviour: reconcile, detect renames since the given commit
-python3 scripts/skill_labels.py --base <previous-commit> --apply
+python3 scripts/skill_labels.py --repository wk1995/skill --base <previous-commit> --apply
 
 # Manual repair
-python3 scripts/skill_labels.py --apply --rename old-name=new-name
-python3 scripts/skill_labels.py --apply --prune
-python3 scripts/skill_labels.py --apply --normalize
+python3 scripts/skill_labels.py --repository wk1995/skill --apply --rename old-name=new-name
+python3 scripts/skill_labels.py --repository wk1995/skill --apply --prune
+python3 scripts/skill_labels.py --repository wk1995/skill --apply --normalize
 ```
 
 `--apply` needs a token in `GITHUB_TOKEN` or `GH_TOKEN` with write access to
@@ -69,16 +74,20 @@ issues; reads work without one on a public repository.
 
 ## Recovery
 
-- **A rename was missed** (the run failed, or the name changed outside a push):
-  the new label is created and the old one is reported as an orphan. Repair it
-  with `--rename old=new`, then optionally `--prune`. Do not delete the old label
-  first, or its issues lose the association.
-- **Two Skills exchange names**: the tool refuses, because GitHub cannot rename
-  two labels onto each other's names in one pass. Rename one label by hand and
-  rerun.
-- **A Skill is retired**: rerun the workflow manually with `prune` enabled. The
-  deleted label leaves the issue timeline intact but disappears from the issues
-  themselves.
+- **A rename was missed**: use `--base <commit>` with a commit before the rename
+  or `--rename old=new` for a managed label. If the destination already exists,
+  move it to a temporary name, preserving its associations, then rerun the
+  rename. Review the temporary label before deciding whether to retain it or
+  migrate its associations.
+- **A Skill's old name still belongs to a current Skill**: resolve the ownership
+  of the affected labels manually before reconciling this transition. Preserve
+  each label's issue associations by moving it through a free name as needed.
+  After verifying the associations, manually apply against the current default
+  branch with `base` set to `HEAD` to record the repaired state as the baseline.
+- **A Skill is retired**: preview the workflow manually with `prune` enabled,
+  then choose `apply` to delete the reported orphans. Prune identifies orphans
+  by the generated description matching the label's name. Deleted labels
+  disappear from all issues and pull requests that carry them.
 - **A hand-written label looks wrong**: `--normalize` rewrites the color and
   description of labels whose name matches a Skill.
 
@@ -92,5 +101,6 @@ issues; reads work without one on a public repository.
   Skill name is adopted rather than duplicated.
 - The workflow is driven by the default branch. A Skill rename staged only on a
   branch does not touch labels until it merges.
-- Concurrent runs are serialized by a workflow concurrency group; a failed run
-  leaves partial changes that the next run reconciles.
+- Workflow runs are serialized. An API failure can leave a partial plan applied.
+  Rerun against the current default branch using the same baseline. Run the CLI
+  with `--apply` only when no other label reconciliation is running.
