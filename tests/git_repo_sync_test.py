@@ -1625,6 +1625,77 @@ class RepoSyncUnitTests(unittest.TestCase):
         self.assertTrue(module.is_protected("feature/x", "main", ["feature/*"]))
         self.assertFalse(module.is_protected("feature/x", "main", []))
 
+    def test_merged_pr_history_disambiguates_replayed_and_advanced_branches(self) -> None:
+        fx = self.fx
+        base = fx.create_remote_branch("old-train", file="base.txt", content="old baseline\n")
+        fx.switch(fx.a, "topic", create=True, start="old-train")
+        fx.write(fx.a, "topic.txt", "submitted to review\n")
+        fx.git_run(fx.a, "add", "topic.txt")
+        head = fx.commit(fx.a, "topic patch")
+        fx.push(fx.a, "topic")
+        fx.switch(fx.a, "old-train")
+        fx.git_run(fx.a, "merge", "--no-ff", "--no-edit", "topic")
+        historical_merge = fx.sha(fx.a, "HEAD")
+        fx.push(fx.a, "old-train")
+        fx.switch(fx.a, "main")
+        fx.git_run(fx.a, "cherry-pick", head)
+        fx.git_run(fx.a, "revert", "--no-edit", "HEAD")
+        fx.push(fx.a, "main")
+        fx.fetch(fx.b)
+        fx.switch(fx.b, "topic", create=True, start="origin/topic")
+        fx.write(fx.b, "local.txt", "added after review\n")
+        fx.git_run(fx.b, "add", "local.txt")
+        fx.commit(fx.b, "post-PR change")
+        fx.switch(fx.b, "main")
+        fx.branch(fx.b, "reused", "origin/old-train~1")
+        snapshot = self.snapshot()
+        cleanup_before = dict(snapshot["summary"])
+        pull = {"number": 27, "branch": "topic", "head": head, "base": base,
+                "base_branch": "old-train", "merge": historical_merge}
+        reused = {**pull, "number": 28, "branch": "reused"}
+        with mock.patch.object(module, "merged_pull_requests", return_value=([pull, reused], False)):
+            module.add_merged_pr_history(self.repo, snapshot)
+
+        history = snapshot["merged_pr_history"]
+        self.assertEqual(history["status"], "complete")
+        topic = {item["target"]: item for item in history["matches"] if item["pr"] == 27}
+        self.assertEqual(topic["local"]["head_relation"], "additional-commits")
+        self.assertEqual(topic["remote"]["head_relation"], "same-head")
+        self.assertEqual(topic["remote"]["default_history"], "matching-patches")
+        reused_match, = [item for item in history["matches"] if item["branch"] == "reused"]
+        self.assertEqual(reused_match["head_relation"], "different-head")
+        self.assertNotIn("topic", snapshot["summary"]["cleanup_remote"])
+        self.assertNotIn("topic", snapshot["summary"]["cleanup_local"])
+        self.assertEqual(snapshot["summary"], cleanup_before)
+        self.assertIn("PR #27 (additional commits; matching patches)", module.render_audit(snapshot))
+
+    def test_merged_pr_lookup_scopes_head_repository_and_reports_failure(self) -> None:
+        pull = {
+            "number": 8,
+            "headRepository": {"nameWithOwner": "owner/repo"},
+            "headRefName": "topic",
+            "headRefOid": "a" * 40,
+            "baseRefName": "old-train",
+            "baseRefOid": "b" * 40,
+            "mergeCommit": {"oid": "c" * 40},
+        }
+        fork = {**pull, "number": 9, "headRepository": {"nameWithOwner": "fork/repo"}}
+        result = subprocess.CompletedProcess([], 0, json.dumps([pull, fork]), "")
+        with (
+            mock.patch.object(module, "github_remote", return_value=("github.example", "owner", "repo")),
+            mock.patch.object(module.shutil, "which", return_value="gh-fixture"),
+            mock.patch.object(module.subprocess, "run", return_value=result) as invoke,
+        ):
+            pulls, limited = module.merged_pull_requests(self.repo)
+            self.assertEqual([item["number"] for item in pulls], [8])
+            self.assertFalse(limited)
+            self.assertIn("github.example/owner/repo", invoke.call_args.args[0])
+
+            invoke.return_value = subprocess.CompletedProcess([], 1, "", "lookup failed")
+            snapshot: dict = {}
+            module.add_merged_pr_history(self.repo, snapshot)
+            self.assertEqual(snapshot["merged_pr_history"], {"status": "unavailable", "reason": "lookup failed"})
+
     def test_open_pull_request_blocks_deletion(self) -> None:
         self.fx.create_remote_branch("squashed", file="squashed.txt", content="squashed\n")
         self.fx.switch(self.fx.a, "main")

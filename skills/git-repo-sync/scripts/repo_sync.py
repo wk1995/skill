@@ -767,6 +767,109 @@ def open_pull_requests(git: Git, remote: str) -> dict[str, list[int]]:
             raise Refusal(f"GitHub PR lookup returned incomplete data: {error}") from error
 
 
+def merged_pull_requests(repo: Repository) -> tuple[list[dict[str, Any]], bool]:
+    gh = shutil.which("gh")
+    if not gh:
+        raise GitError("GitHub CLI (gh) is unavailable")
+    host, owner, name = github_remote(repo.git, repo.remote)
+    repository = f"{owner}/{name}"
+    limit = 1000
+    fields = "number,headRepository,headRefName,headRefOid,baseRefName,baseRefOid,mergeCommit"
+    env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GH_PAGER": "cat", "GH_NO_UPDATE_NOTIFIER": "1"}
+    result = subprocess.run(
+        [gh, "pr", "list", "--repo", f"{host}/{repository}", "--state", "merged",
+         "--limit", str(limit), "--json", fields],
+        cwd=repo.path, capture_output=True, text=True, encoding="utf-8", env=env, timeout=30,
+    )
+    if result.returncode:
+        raise GitError(one_line(result.stderr or result.stdout) or "GitHub merged PR lookup failed")
+    try:
+        items = json.loads(result.stdout)
+        if not isinstance(items, list):
+            raise ValueError("expected a list")
+        pulls = []
+        for item in items:
+            head_repo = item["headRepository"]
+            if head_repo is None or head_repo["nameWithOwner"].casefold() != repository.casefold():
+                continue
+            number, branch, head = item["number"], item["headRefName"], item["headRefOid"]
+            base, merge = item["baseRefOid"], (item["mergeCommit"] or {}).get("oid")
+            if (type(number) is not int or number < 1 or not isinstance(branch, str)
+                    or not isinstance(item["baseRefName"], str) or not SHA_RE.fullmatch(head)
+                    or any(sha and not SHA_RE.fullmatch(sha) for sha in (base, merge))):
+                raise ValueError("invalid merged pull request")
+            pulls.append({"number": number, "branch": branch, "head": head,
+                          "base_branch": item["baseRefName"], "base": base, "merge": merge})
+        return pulls, len(items) >= limit
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise GitError(f"GitHub merged PR lookup returned incomplete data: {error}") from error
+
+
+def is_commit_ancestor(git: Git, ancestor: str, tip: str) -> bool:
+    return git.run("merge-base", "--is-ancestor", ancestor, tip, check=False).returncode == 0
+
+
+def pr_default_history(git: Git, default_sha: str, pull: dict[str, Any]) -> str:
+    head, base, merge = pull["head"], pull["base"], pull["merge"]
+    if merge and is_commit_ancestor(git, merge, default_sha):
+        return "merge-in-default"
+    if is_commit_ancestor(git, head, default_sha):
+        return "head-in-default"
+    if not base:
+        return "unverified"
+    # Limit patch comparison to the PR range. Old version-line ancestry and
+    # unrelated patches ahead of its base do not belong to the PR.
+    common = git.run("merge-base", base, head, check=False)
+    if common.returncode:
+        return "unverified"
+    merges = git.run("rev-list", "--merges", "--max-count=1", f"{base}..{head}", check=False)
+    if merges.returncode or merges.stdout.strip():
+        return "unverified"
+    patches = git.run("cherry", default_sha, head, base, check=False)
+    lines = patches.stdout.splitlines()
+    if patches.returncode == 0 and lines and all(line.startswith("- ") for line in lines):
+        return "matching-patches"
+    return "unverified"
+
+
+def add_merged_pr_history(repo: Repository, snapshot: dict[str, Any]) -> None:
+    try:
+        pulls, limited = merged_pull_requests(repo)
+    except (GitError, OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+        snapshot["merged_pr_history"] = {"status": "unavailable", "reason": str(error)}
+        return
+
+    default_sha = snapshot["repo"]["default_sha"]
+    integration: dict[int, str] = {}
+    matches: list[dict[str, Any]] = []
+    for target in ("local", "remote"):
+        for record in snapshot[f"{target}_branches"]:
+            if record["merged"] or record.get("available") is False:
+                continue
+            aliases = {record["name"]}
+            if record.get("upstream_remote") == repo.remote:
+                aliases.add(record.get("upstream_branch"))
+            for pull in pulls:
+                sha, head = record["sha"], pull["head"]
+                if sha != head and pull["branch"] not in aliases:
+                    continue
+                if sha == head:
+                    relation = "same-head"
+                elif is_commit_ancestor(repo.git, head, sha):
+                    relation = "additional-commits"
+                else:
+                    relation = "different-head"
+                number = pull["number"]
+                if number not in integration:
+                    integration[number] = pr_default_history(repo.git, default_sha, pull)
+                matches.append({"target": target, "branch": record["name"], "sha": sha,
+                                "pr": number, "pr_head": head, "pr_branch": pull["branch"],
+                                "pr_base": pull["base_branch"], "pr_merge": pull["merge"],
+                                "head_relation": relation, "default_history": integration[number]})
+    snapshot["merged_pr_history"] = {"status": "limited" if limited else "complete",
+                                     "matches": matches}
+
+
 def archive_ref(branch: str, sha: str) -> str:
     return f"{ARCHIVE_PREFIX}/{branch}/{sha}"
 
@@ -1322,6 +1425,20 @@ def render_audit(snapshot: dict[str, Any]) -> str:
         lines.append("Stale and unmerged (review only; never deleted in bulk)")
         for name in review:
             lines.append(f"  {name}")
+
+    history = snapshot.get("merged_pr_history", {})
+    if history.get("status") == "unavailable":
+        lines.extend(("", f"Merged PR history unavailable: {history['reason']}"))
+    else:
+        if history.get("status") == "limited":
+            lines.extend(("", "Merged PR history reached the 1000-PR lookup limit"))
+        if history.get("matches"):
+            lines.extend(("", "Merged PR history (review only)"))
+            for match in history["matches"]:
+                relation = match["head_relation"].replace("-", " ")
+                evidence = match["default_history"].replace("-", " ")
+                lines.append(f"  {match['target']:<6} {match['branch']}  PR #{match['pr']}"
+                             f" ({relation}; {evidence})")
 
     if snapshot["findings"]:
         lines.append("")
@@ -2096,6 +2213,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
         default_branch_override=args.default_branch,
         worktree_keep=getattr(args, "keep_worktree", []),
     )
+    if args.check_prs:
+        add_merged_pr_history(repo, snapshot)
     if args.json:
         emit(json.dumps(snapshot, indent=2, ensure_ascii=False))
     else:
@@ -2253,7 +2372,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     audit = subparsers.add_parser("audit", parents=[common], help="report drift and cleanup candidates")
     audit.add_argument("--stale-days", type=int, default=90, help="age in days for stale review (default: 90)")
-    audit.add_argument("--check-prs", action="store_true", help="ask gh for open PRs; fails closed")
+    audit.add_argument("--check-prs", action="store_true",
+                       help="check open PRs and report historical merged PR evidence via gh")
     audit.add_argument("--strict", action="store_true", help="exit 2 when findings exist")
     audit.add_argument(
         "--keep-worktree",

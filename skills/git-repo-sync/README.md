@@ -3,9 +3,9 @@
 Language: **English** | [简体中文](README.zh-CN.md)
 
 Audit and reconcile a Git clone that is shared across devices or teammates.
-Classify ahead, behind, diverged, rewritten, and upstream-gone branches;
-fast-forward safe branches; and remove branches already contained in the
-default branch only after archiving their tips. Unmerged stale branches are
+Classify ahead, behind, diverged, rewritten, and upstream-gone branches and
+report merged PR history. Fast-forward safe branches and archive the tips of
+branches already contained in the default branch before removing them. Unmerged stale branches are
 reported for review and are deleted only when explicitly named. Use it for
 multi-device drift, squash-merge cleanup, and stale branch audits. It does not
 publish commits, resolve conflicts, or synchronize Skill copies.
@@ -29,6 +29,12 @@ local branch, and reports cleanup candidates and blockers:
 ```sh
 python3 <skill-dir>/scripts/repo_sync.py audit --repo . --check-prs
 ```
+
+If a branch still conflicts or adds changes, the audit also reports related
+merged PRs. It identifies an exact reviewed head, later commits, or a
+different head, and checks for the merge, head, or matching PR patches in the
+audit base's history. Treat this as historical evidence. Bulk cleanup
+continues to require proof against the current tree.
 
 Fast-forward only. This never pushes a commit and never rewrites history:
 

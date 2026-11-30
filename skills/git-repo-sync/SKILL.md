@@ -1,6 +1,6 @@
 ---
 name: git-repo-sync
-description: Audit and reconcile a Git clone shared across devices or teammates. Classify ahead, behind, diverged, rewritten, and upstream-gone branches; fast-forward safe branches; remove branches already contained in the default branch after archiving their tips, and delete other stale branches only when explicitly named. Use for multi-device drift, squash-merge cleanup, and stale branch audits; do not use to publish commits, resolve conflicts, or synchronize Skill copies.
+description: Audit and reconcile a Git clone shared across devices or teammates. Classify ahead, behind, diverged, rewritten, and upstream-gone branches and report merged PR history. Fast-forward safe branches, remove branches already contained in the default branch after archiving their tips, and delete other stale branches only when explicitly named. Use for multi-device drift, squash-merge cleanup, and stale branch audits; do not use to publish commits, resolve conflicts, or synchronize Skill copies.
 metadata:
   sync_id: "git-repo-sync"
   version: "0.1.0"
@@ -192,6 +192,17 @@ python3 <skill-dir>/scripts/repo_sync.py audit --repo . --stale-days 90 --check-
 ```
 
 - `--stale-days N` marks branches whose tip commit is at least `N` days old.
+- With `--check-prs`, audit also reports merged PR history for branches that
+  still fail the current merge check. A PR can match the exact reviewed head,
+  be an ancestor of an advanced branch, or have a different head under the
+  same branch or upstream name. Check the recorded merge or head against the
+  audit base's history. For rewritten history, matching Git patch IDs are
+  limited to the original PR range and reported separately.
+- Merged PR history is review evidence. Changes may have been reverted or
+  altered after integration, and differently named revisions may require
+  manual comparison. Continue to use the current merge check for bulk
+  cleanup. JSON reports the historical evidence and lookup status under
+  `merged_pr_history`.
 - `--keep-worktree <selector>` previews what `prune --keep-worktree` would hold.
 - `--strict` exits 2 when findings exist, without changing anything.
 - `--offline` uses existing refs and skips network access; treat the result as a

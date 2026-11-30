@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Report merged PR history during audit, including rewritten patches and commits added after review, without changing bulk prune eligibility.
 - Show tracked changes, untracked entries, and ignored entries that block worktree directory removal in terminal and JSON prune previews.
 - Limit fetches to the selected remote's branch tracking refs. Require one matching fetch and push URL before remote deletion, and bind PR checks to head refs of the selected GitHub repository.
 - Identify the current branch by its full ref, hold duplicate checkouts, and revalidate worktree identity and state before mutation. Preserve ignored files and hold the matching remote branch when a requested checkout removal fails.
