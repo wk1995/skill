@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Add `plan-adopt` for existing forks. It inventories same-name branch histories, preserves existing personal defaults where possible, and reports naming or history conflicts without changing refs, settings or stored profiles. Existing commands and state formats remain compatible.
 - Development validation uses isolated local bare repositories and controlled GitHub adapter fixtures. A live GitHub fork/default-setting workflow remains unverified; no production test repositories are created implicitly.
 
 ## [0.0.1] - 2026-11-06

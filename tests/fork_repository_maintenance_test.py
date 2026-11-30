@@ -89,6 +89,10 @@ class ForkTests(unittest.TestCase):
         self.profile_id = result['profile_id']
         return plan, result
 
+    def plan_adopt(self, *args, ok=True):
+        return self.cli('plan-adopt', '--provider', 'local', '--source', self.a,
+                        '--destination', self.b, *args, ok=ok)
+
     def heads(self, repo=None):
         output = self.git(repo or self.b, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads')
         return dict(line.split(' ', 1) for line in output.splitlines())
@@ -131,6 +135,124 @@ class ForkTests(unittest.TestCase):
     def test_all_branch_fork_has_same_names_plus_personal_default(self):
         self.initialize('all', ())
         self.assertEqual(set(self.heads()), {'refs/heads/main', 'refs/heads/release/5', 'refs/heads/develop', 'refs/heads/personal-main'})
+
+    def test_adoption_reports_history_and_preserves_existing_fork(self):
+        self.git(None, 'clone', '--bare', str(self.a), str(self.b))
+        upstream_main = self.advance('main')
+        self.advance('release/5')
+        self.git(self.work, 'switch', '-c', 'personal-main-edit', self.initial)
+        (self.work / 'feature.txt').write_text('personal feature\n')
+        fork_main = self.commit(self.work, 'local main edit')
+        self.git(self.work, 'push', str(self.b), 'HEAD:main', 'HEAD:develop', 'HEAD:feature/keep')
+        self.git(self.work, 'push', 'origin', self.initial + ':refs/heads/new-upstream',
+                 self.initial + ':refs/heads/aligned')
+        self.git(self.work, 'push', str(self.b), self.initial + ':refs/heads/aligned')
+        before = self.heads(), self.heads(self.a)
+
+        report = self.plan_adopt('--default-name', 'personal-main')
+        self.assertEqual(report['status'], 'adoption-review')
+        self.assertEqual(report['current_default'], {'name': 'main', 'oid': fork_main})
+        self.assertEqual(report['personal_default'],
+                         {'name': 'personal-main', 'oid': fork_main, 'action': 'create-and-set'})
+        branches = {row['name']: row for row in report['branches']}
+        expected = {
+            'aligned': ('aligned', 'source-candidate', 0, 0),
+            'develop': ('ahead', 'review-migration', 1, 0),
+            'feature/keep': ('fork-only', 'retain', None, None),
+            'main': ('diverged', 'review-migration', 1, 1),
+            'new-upstream': ('missing-in-fork', 'consider-import', None, None),
+            'release/5': ('behind', 'source-candidate', 0, 1),
+        }
+        for name, values in expected.items():
+            with self.subTest(name=name):
+                row = branches[name]
+                self.assertEqual(tuple(row[k] for k in ('relation', 'action', 'fork_only_commits',
+                                                       'upstream_only_commits')), values)
+        self.assertEqual(set(branches), set(expected))
+        self.assertEqual(branches['main']['upstream_oid'], upstream_main)
+        self.assertEqual(branches['main']['fork_oid'], fork_main)
+        self.assertEqual((self.heads(), self.heads(self.a)), before)
+        self.assertEqual(self.git(self.b, 'symbolic-ref', 'HEAD').strip(), 'refs/heads/main')
+        self.assertFalse(self.state.exists())
+
+    def test_adoption_reuses_independent_default_and_respects_selection(self):
+        self.git(None, 'clone', '--bare', str(self.a), str(self.b))
+        no_default = self.plan_adopt('--scope', 'single', '--branch', 'main')
+        self.assertEqual(no_default['personal_default']['action'], 'choose-name')
+        self.git(self.a, 'push', str(self.b), 'main:personal-main')
+        self.git(self.b, 'symbolic-ref', 'HEAD', 'refs/heads/personal-main')
+        report = self.plan_adopt('--scope', 'single', '--branch', 'main')
+        self.assertEqual(report['personal_default'],
+                         {'name': 'personal-main', 'oid': self.initial, 'action': 'keep'})
+        branches = {row['name']: row for row in report['branches']}
+        self.assertEqual(branches['release/5']['relation'], 'unselected')
+        self.assertEqual(branches['personal-main']['action'], 'personal-default')
+        switch = self.plan_adopt('--scope', 'single', '--branch', 'main', '--default-name', 'develop')
+        self.assertEqual(switch['personal_default']['action'], 'set-existing')
+        self.assertEqual(self.git(self.b, 'symbolic-ref', 'HEAD').strip(), 'refs/heads/personal-main')
+        self.assertFalse(self.state.exists())
+
+    def test_adoption_reports_name_conflict_and_cannot_apply_report(self):
+        self.git(None, 'clone', '--bare', str(self.a), str(self.b))
+        self.git(self.a, 'push', str(self.b), 'main:Feature/keep')
+        self.git(self.work, 'push', 'origin', 'main:feature')
+        before = self.heads()
+        report = self.plan_adopt('--scope', 'single', '--branch', 'feature')
+        row = next(row for row in report['branches'] if row['name'] == 'feature')
+        self.assertEqual(row['name_conflicts'], ['Feature/keep'])
+        self.assertEqual(row['action'], 'review-migration')
+        self.plan_adopt('--default-name', 'MAIN', ok=False)
+        path = self.root / 'adoption-report.json'
+        path.write_text(json.dumps(report))
+        error = self.cli('fork', '--plan', path, '--approve-plan', 'fake', ok=False)
+        self.assertIn('unsupported operation kind', error['error'])
+        self.assertEqual(self.heads(), before)
+        self.assertFalse(self.state.exists())
+
+    def test_adoption_reports_case_alias_of_current_default(self):
+        self.git(None, 'init', '--bare', '--initial-branch=MAIN', str(self.b))
+        self.git(self.a, 'push', str(self.b), 'main:MAIN')
+        report = self.plan_adopt('--scope', 'single', '--branch', 'main')
+        self.assertEqual(report['personal_default']['action'], 'choose-name')
+        branches = {row['name']: row for row in report['branches']}
+        self.assertEqual(branches['main']['name_conflicts'], ['MAIN'])
+        self.assertEqual(branches['main']['action'], 'review-migration')
+        self.assertEqual(branches['MAIN']['action'], 'retain')
+        self.assertEqual(self.heads(), {'refs/heads/MAIN': self.initial})
+        self.assertFalse(self.state.exists())
+
+    def test_adoption_requires_an_existing_fork_and_reports_registration(self):
+        error = self.plan_adopt(ok=False)
+        self.assertIn('existing fork', error['error'])
+        self.assertFalse(self.b.exists())
+        self.assertFalse(self.state.exists())
+        self.initialize()
+        before = self.state_digest(), self.heads()
+        report = self.plan_adopt()
+        self.assertEqual(report['status'], 'already-registered')
+        self.assertEqual(report['profile_id'], self.profile_id)
+        self.assertEqual(report['registered_default'], 'personal-main')
+        self.assertEqual((self.state_digest(), self.heads()), before)
+
+    def test_adoption_github_reads_only_and_requires_the_right_parent(self):
+        args = entrypoint.parser().parse_args(
+            ['plan-adopt', '--source', 'acme/project', '--destination', 'my-account/project'])
+        store = core.Store(self.state)
+        upstream = {'id': 1, 'default_branch': 'main'}
+        fork = {'id': 2, 'default_branch': 'main', 'parent': {'id': 1}}
+        with patch.object(core.Provider, 'api', side_effect=[upstream, fork]) as api:
+            with patch.object(core.Provider, 'heads', return_value={'main': self.initial}):
+                report = engine.plan_adopt(args, store)
+        self.assertEqual(report['branches'][0]['action'], 'source-candidate')
+        self.assertEqual([call.args for call in api.call_args_list],
+                         [('repos/acme/project',), ('repos/my-account/project',)])
+        fork['parent'] = {'id': 3}
+        with patch.object(core.Provider, 'api', side_effect=[upstream, fork]):
+            with patch.object(core.Provider, 'heads') as heads:
+                with self.assertRaisesRegex(core.Failure, 'not a direct fork'):
+                    engine.plan_adopt(args, store)
+                heads.assert_not_called()
+        self.assertFalse(self.state.exists())
 
     def test_missing_base_rejected_without_state_or_destination(self):
         self.cli('fork', '--provider', 'local', '--source', self.a, '--destination', self.b,

@@ -2,13 +2,14 @@
 
 Language: **English** | [简体中文](README.zh-CN.md)
 
-Fork Repository Maintenance creates selected-branch forks, manually synchronizes same-name source branches without changing an independent personal default branch, integrates personal features separately, and preserves or restores verified Git bundle snapshots.
+Fork Repository Maintenance plans adoption of existing forks, creates selected-branch forks, manually synchronizes same-name source branches without changing an independent personal default branch, integrates personal features separately, and preserves or restores verified Git bundle snapshots.
 
 ## How To Use It
 
 Ask for outcomes such as:
 
 - “Fork A's main and release/5 into B, and create personal-main as my independent default.”
+- “Inspect my existing fork and tell me which branches can become sources and how to keep my current work.”
 - “Synchronize all existing corresponding source branches, without importing new upstream branches.”
 - “Import upstream's new develop branch, keeping my personal default unchanged.”
 - “Upgrade my personal version from upstream 5 to 7 while preserving feature X.”
@@ -16,7 +17,17 @@ Ask for outcomes such as:
 
 Requires Python 3.11+, Git 2.45+ and macOS/Linux. GitHub.com operations also require the authenticated `gh` CLI and suitable permissions. No live GitHub writes have been certified in this release; isolated real-Git repositories and controlled API fixtures provide the implementation evidence. Other Git hosting providers and native Windows writes are not supported.
 
-Use the script in this Skill's `scripts/` directory. Plans and runtime state belong outside source trees. Commands below illustrate a GitHub workflow; replace the repositories and paths with the user's authorized targets:
+Run the commands from the Skill directory and substitute your repositories and paths. For an existing fork, start with an adoption inventory.
+
+```bash
+python3 scripts/fork_maintenance.py plan-adopt \
+  --source acme/project --destination my-account/project \
+  --scope selected --branch main --branch release/5
+```
+
+The JSON report identifies source candidates, branches containing Fork-only commits, and naming conflicts. It proposes keeping an existing independent default when possible. Use `--default-name` to evaluate an existing alternative or a new branch starting at the current Fork default. A registered Fork returns its `profile_id` for `inspect` and `plan-sync`. The inventory preserves remote refs, default settings and runtime profiles. Any branch or role migration requires a separate operation.
+
+For initialization, keep plans and runtime state outside source trees.
 
 ```bash
 python3 scripts/fork_maintenance.py fork \
@@ -69,7 +80,7 @@ Read [the runtime contract](references/runtime-contract.md) for results, state l
 
 ## When It Triggers
 
-Fork initialization/adoption with selected source branches and an independent personal default; explicit manual source synchronization; separate personal-version integration; Git history preservation, inventory and offline restoration.
+Adoption planning for an existing fork, or initialization with selected source branches and an independent personal default. Also covers explicit manual source synchronization, separate personal-version integration, and Git history preservation and offline restoration.
 
 ## When It Does Not Trigger
 

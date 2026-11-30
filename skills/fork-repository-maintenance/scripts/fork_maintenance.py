@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual same-name source synchronization, personal integration and preservation."""
+"""Fork adoption, manual source synchronization, personal integration and preservation."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,14 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--state-dir', default=str(Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'fork-repository-maintenance'))
     sub = p.add_subparsers(dest='command', required=True)
+    adopt = sub.add_parser('plan-adopt', help='inventory an existing fork and report adoption steps')
+    adopt.add_argument('--provider', choices=('github', 'local'), default='github')
+    adopt.add_argument('--source', required=True)
+    adopt.add_argument('--destination', required=True)
+    adopt.add_argument('--scope', choices=('single', 'selected', 'all'), default='all')
+    adopt.add_argument('--branch', action='append', default=[])
+    adopt.add_argument('--default-name', help='existing or proposed personal default branch')
+    adopt.add_argument('--json', action='store_true', help='output is always machine-readable JSON')
     for name in ('fork', 'plan-sync', 'sync', 'integrate', 'preserve', 'restore', 'resume', 'abort', 'inspect'):
         q = sub.add_parser(name)
         q.add_argument('--json', action='store_true', help='output is always machine-readable JSON')
@@ -62,7 +70,9 @@ def main(argv=None):
         require(os.name == 'posix', 'this implementation currently supports macOS/Linux only')
         check_git()
         store = Store(args.state_dir)
-        if args.command in ('resume', 'abort'):
+        if args.command == 'plan-adopt':
+            result = engine.plan_adopt(args, store)
+        elif args.command in ('resume', 'abort'):
             require({x.split('=',1)[0] for x in raw if x.startswith('--')} <= {'--state-dir','--operation','--approve-plan','--json'}, 'resume/abort cannot override planned inputs', 2)
             require(args.operation and args.approve_plan, '--operation and --approve-plan are required', 2)
             require(not args.plan and not args.refresh and not args.dry_run and not args.save_plan,
@@ -107,7 +117,8 @@ def main(argv=None):
         code = error.code if isinstance(error, Failure) else 2
         failure = {'status': 'uncertain' if code == 5 else 'blocked', 'error': redact(error), 'exit_code': code}
         try:
-            identifier = args.operation or (read_json(args.plan)['id'] if args.plan else None)
+            plan_path = getattr(args, 'plan', None)
+            identifier = getattr(args, 'operation', None) or (read_json(plan_path)['id'] if plan_path else None)
             if identifier and 'store' in locals():
                 record = read_json(store.path('operations', identifier))
                 failure.update(operation_id=identifier, recovery_paths=[redact(x) for x in record.get('recovery_paths', []) if isinstance(x,str)])

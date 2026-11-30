@@ -17,6 +17,7 @@ arbitrary symlink aliases are rejected. Path checks are conservatively case fold
 
 | Command | Planning inputs | Applying |
 | --- | --- | --- |
+| plan-adopt | provider github/local, source, existing destination, optional scope/branch and default-name | Advisory JSON inventory |
 | fork | provider github/local, source, destination, scope, repeated branch, default-name, optional default-base, checkout | --plan and matching --approve-plan |
 | plan-sync | profile, scope, repeated branch, new-branches existing-only/include-new | Produces plan only |
 | sync | No direct write inputs | Apply saved sync plan |
@@ -37,6 +38,32 @@ Plan JSON rejects duplicate/unknown keys and invalid types. Digest uses canonica
 UTF-8 JSON excluding the digest field. Plans expire after 24 hours; input drift
 or expiry requires a new plan. Authorization is the caller's responsibility:
 approve-plan binds explicit inputs and is not cryptographic authentication.
+
+### Existing fork inventory
+
+`plan-adopt` inventories the existing Fork's branches and compares selected
+same-name upstream branches. Selection defaults to `all`. A report with
+`adoption-review` gives the observed upstream and Fork SHAs, unique commit
+counts for compared pairs, and a suggested action for each branch. An
+`aligned` or `behind` branch without name conflicts is a source candidate.
+`ahead` and `diverged` both mean the Fork has commits the same-name upstream
+branch does not contain. Diverged includes histories with no common ancestor.
+Selected names blocked by case aliases or namespace overlap require migration.
+Existing Fork-only and unselected branches are retained in the inventory.
+
+An independent existing default can be kept. An optional `--default-name`
+selects an existing branch outside the source selection or proposes a new one
+at the current Fork default SHA to preserve its history. If the current default
+also exists upstream or has a naming conflict, the report asks for a personal
+name unless one was supplied. A registered destination returns
+`already-registered` with its profile ID and registered default name for
+comparison with the current default.
+
+The command reads repository metadata and uses a disposable bare Git repository
+to compare unequal heads. It writes only the report to stdout and creates no
+checkout, persistent cache, profile, journal, or remote change. The report is
+advisory and has no approval digest. Complex role migrations still require
+separate planning and execution.
 
 ## State schema v1
 

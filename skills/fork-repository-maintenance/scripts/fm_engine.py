@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from fm_core import (Failure, Provider, Store, ancestor, atomic_json, branch, canonical,
+from fm_core import (Failure, Provider, Store, ancestor, atomic_json, branch, branch_name_conflict, canonical,
                      check_git, digest, git, keys, names_available, new_id, no_links, now,
                      oid, prepare_cache, publish_ref, read_json, require, run, safe_output,
                      select, validate_profile, new_json, publish_directory, disable_filters, workspace_roots)
@@ -191,18 +191,25 @@ def prepare(plan, args, store):
     return cache
 
 
+def registered_destination(store, provider, destination_id):
+    profiles = no_links(store.root / 'profiles')
+    for path in profiles.glob('*.json'):
+        profile = read_json(path)
+        validate_profile(profile)
+        if profile['provider'] == provider.kind and profile['b_id'] == destination_id:
+            require(path.stem == profile['id'], 'profile identity mismatch')
+            return profile
+    return None
+
+
 def plan_fork(args, store):
     provider = Provider(args.provider, args.source, args.destination)
     Store(store.root, provider)
     validate_plan_output(args, store, provider)
     a = provider.metadata('a'); b = provider.metadata('b', missing=True)
     if b:
-        profiles = no_links(store.root / 'profiles')
-        if profiles.exists():
-            for path in profiles.glob('*.json'):
-                registered = read_json(path); validate_profile(registered)
-                require(not (registered['provider'] == provider.kind and registered['b_id'] == b['id']),
-                        'destination already registered; use its profile or an explicit migration')
+        require(not registered_destination(store, provider, b['id']),
+                'destination already registered; use its profile or an explicit migration')
     ah = provider.heads('a'); bh = provider.heads('b') if b else {}
     if b: provider.verify_parent(a, b)
     requested = select(ah, args.scope, args.branch)
@@ -228,6 +235,98 @@ def plan_fork(args, store):
                                 'action': 'create' if before is None else ('noop' if before == ah[name] else 'fast-forward')})
     prepare(plan, args, store)
     return finish_plan(plan, args, store)
+
+
+def adoption_branch_differences(provider, requested, upstream, fork):
+    changed = [name for name in requested if name in fork and fork[name] != upstream[name]]
+    if not changed:
+        return {}
+    refs = [(side, 'refs/heads/' + name, heads[name]) for name in changed
+            for side, heads in (('a', upstream), ('b', fork))]
+    with tempfile.TemporaryDirectory(prefix='fork-adopt-') as temporary:
+        scratch = Store(Path(temporary) / 'state', provider)
+        cache = prepare_cache(scratch, provider, refs, refresh=True)
+        return {
+            name: tuple(map(int, git(cache, 'rev-list', '--left-right', '--count',
+                                     fork[name] + '...' + upstream[name]).stdout.split()))
+            for name in changed
+        }
+
+
+def conflicting_branch_names(name, names):
+    return sorted(other for other in names if other != name and branch_name_conflict(name, other))
+
+
+def plan_adopt(args, store):
+    provider = Provider(args.provider, args.source, args.destination)
+    Store(store.root, provider)
+    if args.default_name is not None:
+        branch(args.default_name)
+    a, b = provider.metadata('a'), provider.metadata('b', missing=True)
+    require(b, 'adoption requires an existing fork')
+    require(a['id'] != b['id'], 'source and destination are the same repository')
+    provider.verify_parent(a, b)
+    upstream, fork = provider.heads('a'), provider.heads('b')
+    requested = set(select(upstream, args.scope, args.branch))
+    require(a['default'] in upstream and b['default'] in fork, 'repository default branch reference missing')
+    report = {
+        'status': 'adoption-review', 'source': provider.source, 'destination': provider.destination,
+        'upstream_default': {'name': a['default'], 'oid': upstream[a['default']]},
+        'current_default': {'name': b['default'], 'oid': fork[b['default']]},
+    }
+    registered = registered_destination(store, provider, b['id'])
+    if registered:
+        require(registered['a_id'] == a['id'], 'registered upstream identity changed')
+        return dict(report, status='already-registered', profile_id=registered['id'],
+                    registered_default=registered['personal_default'])
+    require(not store.path('profiles', provider.profile_id).exists(), 'registered fork identity changed')
+
+    current = b['default']
+    personal = args.default_name
+    names = set(fork) | requested
+    if personal is None and current not in upstream and not conflicting_branch_names(current, names):
+        personal = current
+    if personal is None:
+        default_action = 'choose-name'
+    else:
+        require(personal not in requested, 'personal default cannot also be a selected source branch')
+        conflicts = conflicting_branch_names(personal, names)
+        require(not conflicts, 'personal default conflicts with branch names: ' + ', '.join(conflicts))
+        if personal == current:
+            default_action = 'keep'
+        elif personal in fork:
+            default_action = 'set-existing'
+        else:
+            default_action = 'create-and-set'
+    report['personal_default'] = {'name': personal, 'oid': fork.get(personal, fork[current]), 'action': default_action}
+
+    differences = adoption_branch_differences(provider, requested, upstream, fork)
+    branches = []
+    for name in sorted(names):
+        upstream_oid, fork_oid = upstream.get(name), fork.get(name)
+        fork_only = upstream_only = None
+        conflicts = conflicting_branch_names(name, names) if name in requested else []
+        if name not in requested:
+            relation = 'unselected' if upstream_oid else 'fork-only'
+            action = 'personal-default' if name == personal else 'retain'
+        elif fork_oid is None:
+            relation, action = 'missing-in-fork', 'consider-import'
+        elif fork_oid == upstream_oid:
+            relation, action = 'aligned', 'source-candidate'
+            fork_only = upstream_only = 0
+        else:
+            fork_only, upstream_only = differences[name]
+            if fork_only == 0:
+                relation, action = 'behind', 'source-candidate'
+            else:
+                relation = 'diverged' if upstream_only else 'ahead'
+                action = 'review-migration'
+        branches.append({
+            'name': name, 'upstream_oid': upstream_oid, 'fork_oid': fork_oid,
+            'relation': relation, 'action': 'review-migration' if conflicts else action,
+            'fork_only_commits': fork_only, 'upstream_only_commits': upstream_only, 'name_conflicts': conflicts,
+        })
+    return dict(report, branches=branches)
 
 
 def plan_sync(args, store):

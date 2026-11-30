@@ -225,15 +225,24 @@ def oid(value):
     return value
 
 
+def branch_name_conflict(left, right):
+    left, right = left.casefold(), right.casefold()
+    if left == right:
+        return 'case-only branch alias'
+    if right.startswith(left + '/') or left.startswith(right + '/'):
+        return 'branch namespace collision'
+    return None
+
+
 def names_available(names):
     for name in names:
         branch(name)
     ordered = sorted(set(names))
     for i, left in enumerate(ordered):
         for right in ordered[i + 1:]:
-            require(left.casefold() != right.casefold(), 'case-only branch alias: ' + left)
-            require(not right.casefold().startswith(left.casefold() + '/')
-                    and not left.casefold().startswith(right.casefold() + '/'), 'branch namespace collision: ' + left)
+            conflict = branch_name_conflict(left, right)
+            if conflict:
+                raise Failure(conflict + ': ' + left)
 
 
 def select(heads, scope, requested):

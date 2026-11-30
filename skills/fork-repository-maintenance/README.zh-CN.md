@@ -2,13 +2,14 @@
 
 语言：[English](README.md) | **简体中文**
 
-Fork Repository Maintenance 支持选定分支 Fork，在不改变独立个人默认分支的前提下手动同步同名来源分支，单独整合个人功能，并保存或恢复经过验证的 Git bundle 快照。
+Fork Repository Maintenance 支持规划已有 Fork 的接管、选定分支 Fork，在不改变独立个人默认分支的前提下手动同步同名来源分支，单独整合个人功能，并保存或恢复经过验证的 Git bundle 快照。
 
 ## 如何使用
 
 可以直接提出：
 
 - “把 A 的 main 和 release/5 Fork 到 B，另建 personal-main 作为我的默认分支。”
+- “盘点我已有的 Fork，看看哪些分支能作为来源，怎么保留我已有的改动。”
 - “同步全部已有对应来源分支，不引入 A 新建的分支。”
 - “引入 A 新建的 develop，保留我的个人默认分支不变。”
 - “把我的版本从上游 5 升级到 7，并保留功能 X。”
@@ -16,7 +17,17 @@ Fork Repository Maintenance 支持选定分支 Fork，在不改变独立个人�
 
 要求 Python 3.11+、Git 2.45+ 和 macOS/Linux。GitHub.com 操作还要求当前账号已登录的 gh CLI 及相应权限。本版使用真实隔离 Git 仓库和受控 API 夹具验证，尚未认证真实 GitHub 写入流程；不支持其他托管平台或原生 Windows 写操作。
 
-使用本 Skill 的 scripts/fork_maintenance.py，计划和状态放在源码树外。下面的仓库和路径都应替换为用户授权的目标：
+在本 Skill 目录运行命令，替换成自己的仓库和路径。已有 Fork 可以先做接管盘点。
+
+```bash
+python3 scripts/fork_maintenance.py plan-adopt \
+  --source acme/project --destination my-account/project \
+  --scope selected --branch main --branch release/5
+```
+
+JSON 报告会列出来源候选、含 Fork 独有提交的分支和名称冲突，并在可行时建议保留已有独立默认分支。可用 `--default-name` 评估切换到其他已有分支，或评估从当前 Fork 默认分支建立一条新分支。已登记的 Fork 会返回 `profile_id`，可用于 `inspect` 和 `plan-sync`。盘点保留远端引用、默认设置和运行配置。分支或角色迁移需另行执行。
+
+初始化 Fork 时，计划和状态放在源码树外。
 
 ```bash
 python3 scripts/fork_maintenance.py fork \
@@ -69,7 +80,7 @@ python3 scripts/fork_maintenance.py restore \
 
 ## 何时触发
 
-选定来源分支并建立独立个人默认分支的 Fork 初始化/接管；明确的手动来源同步；单独升级个人版本；Git 历史保全、盘点和离线恢复。
+已有 Fork 接管规划，或选定来源分支并建立独立个人默认分支的 Fork 初始化。也适用于明确的手动来源同步、单独升级个人版本，以及 Git 历史保全和离线恢复。
 
 ## 何时不触发
 

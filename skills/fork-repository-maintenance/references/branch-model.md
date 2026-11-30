@@ -19,6 +19,10 @@ then imports explicit heads and removes only an authorized unchanged bootstrap
 head created by that operation. Reused repositories with extra heads require an
 explicit migration; the initializer does not clean them up.
 
+For an existing Fork, start with `plan-adopt` to inspect same-name histories
+and evaluate an existing or proposed personal default. Its source candidates
+are suggestions for review and do not establish ownership.
+
 ```mermaid
 flowchart LR
     A5[A main 5] --> A7[A main 7]

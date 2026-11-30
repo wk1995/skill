@@ -1,12 +1,13 @@
 ---
 name: fork-repository-maintenance
-description: Create selected-branch forks, manually synchronize same-name source branches while protecting an independent personal default branch, integrate upstream versions into personal work, and preserve or restore verified Git snapshots. Use for fork setup, source sync, personal fork upgrades, or code preservation; exclude ordinary Git operations, release trains, and Skill-copy synchronization.
+description: Plan adoption of existing forks, create selected-branch forks, manually synchronize same-name source branches while protecting an independent personal default branch, integrate upstream versions into personal work, and preserve or restore verified Git snapshots. Use for fork adoption and setup, source sync, personal fork upgrades, or code preservation; exclude ordinary Git operations, release trains, and Skill-copy synchronization.
 metadata:
   sync_id: "fork-repository-maintenance"
   version: "0.0.1"
   triggering:
     include:
-      - Create or adopt a fork containing one, selected, or all upstream branches with a separate personal default branch.
+      - Inventory an existing fork and plan its adoption while preserving personal branches and commits.
+      - Create a fork containing one, selected, or all upstream branches with a separate personal default branch.
       - Manually synchronize one, selected, or all same-name source branches, optionally importing newly created upstream branches.
       - Adapt personal fork features to an upstream version or preserve and restore independent Git snapshots.
     exclude:
@@ -28,6 +29,10 @@ Use the self-contained standard-library CLI at `scripts/fork_maintenance.py`.
 Read [references/runtime-contract.md](references/runtime-contract.md) for exact
 commands, plans, state, errors, prerequisites and recovery limitations.
 
+- **Adopt**. Start existing forks with `plan-adopt`. Review the proposed
+  personal default, source candidates and branches requiring migration. Use an
+  already registered profile for normal maintenance. The report is advisory
+  and preserves the existing refs, default setting and profiles.
 - **Fork**: establish A, B/account, checkout path and single/selected/all branch
   scope. If A's default branch is selected, use its copied SHA as the base;
   otherwise obtain the selected base from the user. Always create a differently
