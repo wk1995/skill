@@ -92,7 +92,7 @@ Agent Skills 规范只要求 `SKILL.md`，但本仓库额外要求双语使用�
 <!-- skills-catalog:start -->
 | Skill | 用途 | 文档 |
 | --- | --- | --- |
-| `agent-client-projects` | 创建和修复基于 Git 仓库或链接工作树的本地 Codex 项目。可以替换需求项目里误挂载的主工作目录，把分散的 worktree 汇总到同一个需求目录，并配置本机默认的需求项目父目录。 | [README](skills/agent-client-projects/README.zh-CN.md) |
+| `agent-client-projects` | 创建和修复基于 Git 仓库或链接工作树的本地 AI Agent 客户端项目。需求项目的来源一律是从各仓库主工作树派生出的 worktree，不会挂载主工作目录本身。可以替换误挂载的主工作目录，把分散的 worktree 汇总到同一个需求目录，并配置本机默认的需求项目父目录。 | [README](skills/agent-client-projects/README.zh-CN.md) |
 | `build-pipeline-engineering` | `build-pipeline-engineering` 用于配置和执行 Android、Windows、Linux 及插件的可复现可分发构建流水线：从一个确定源码引用完成 build variant 选择、安装包格式选择、环境配置、签名、运行依赖处理、安装校验与输出上传。对于支持 variant 的目标，未指定时默认使用 `release`；在 GitHub Actions 中，构建输出默认上传到 GitHub Actions Artifacts。 | [README](skills/build-pipeline-engineering/README.zh-CN.md) |
 | `choose-project-doc-location` | `choose-project-doc-location` 为项目文档选择路径，并整理指定文件夹或项目下的文档位置。适用于 PRD、技术文档和机器可读状态机规格文件，不管理它们的业务关联或内容 Schema。 | [README](skills/choose-project-doc-location/README.zh-CN.md) |
 | `email-management` | 通过现有 CLI/MCP 后端管理选定的 QQ、网易、Gmail、飞书及标准 IMAP/SMTP 邮箱，提供仅存本机的账号引用、阅读、搜索、草稿、经授权的发送和基础管理。用于邮箱接入和邮件任务，不用于邮件服务器运维或营销群发。 | [README](skills/email-management/README.zh-CN.md) |
