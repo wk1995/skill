@@ -7,6 +7,9 @@
 - Persist a machine-local default requirement parent outside Git worktrees. Require a project path when the user has supplied no default.
 - Document the settings exit-code contract, add `unset`, and reject a filesystem root or the home directory as the stored default.
 - Require case-alias detection through directory listings and full commit IDs for detached worktrees.
+- Describe the Skill as client-neutral; client-specific registration steps stay in each Agent build.
+- Require every requirement project source to be a linked worktree created from the main working tree, replacing any attached main checkout.
+- Apply a saved default parent without asking again; a per-project path still overrides it.
 
 ## [0.0.1] - 2026-12-02
 

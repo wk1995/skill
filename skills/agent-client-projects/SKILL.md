@@ -1,14 +1,14 @@
 ---
 name: agent-client-projects
-description: Create and repair local Codex projects backed by Git repositories or linked worktrees. Replace main checkouts in requirement projects, consolidate linked worktrees under one requirement folder, and configure the local default parent directory.
+description: Create and repair local AI agent client projects backed by Git repositories or linked worktrees. Requirement projects attach worktrees created from each repository's main working tree, never a main checkout. Replace main checkouts, consolidate linked worktrees under one requirement folder, and configure the machine-local default parent directory.
 metadata:
   sync_id: "agent-client-projects"
   version: "0.0.1"
   triggering:
     include:
-      - "Create a local Codex project for an existing Git repository."
-      - "Create a local Codex project for a requirement spanning one or more Git repository projects."
-      - "Replace main checkouts or consolidate scattered worktrees in an existing Codex requirement project."
+      - "Create a local AI agent client project for an existing Git repository."
+      - "Create a local AI agent client project for a requirement spanning one or more Git repository projects."
+      - "Replace main checkouts or consolidate scattered worktrees in an existing requirement project."
       - "Configure the machine-local default parent directory for requirement projects."
     exclude:
       - "Create a repository, branch, or worktree as a standalone Git task."
@@ -28,7 +28,7 @@ Resolve the requested repository to the canonical path of its main working tree.
 
 ## Requirement Project
 
-A requirement project has a dedicated local folder containing one or more linked Git worktrees from Git repository projects. Attach the worktree roots as the project's source folders. Each worktree belongs to its own requirement so parallel requirements can use separate checkouts of the same repository.
+A requirement project has a dedicated local folder containing one or more linked Git worktrees from Git repository projects. Attach the worktree roots as the project's source folders. Every source is a linked worktree created from that repository's main working tree; a main checkout is never a requirement source, so replace one instead of attaching it. Each worktree belongs to its own requirement so parallel requirements can use separate checkouts of the same repository.
 
 For an existing project that needs its sources replaced or moved, follow [Repair an existing requirement project](references/repair-requirement-project.md). For a new project, use the steps below.
 
@@ -46,6 +46,6 @@ For an existing project that needs its sources replaced or moved, follow [Repair
 
 ### Requirement Directory Settings
 
-Use a requirement path the user has specified or already confirmed for this operation. Otherwise read the machine-local default parent with `python3 scripts/requirements_root.py get` from the Skill directory and use `<default-parent>/<requirement-folder-name>`. Use the project name as the folder name when it is a valid single component. Confirm the path with the user when there is no saved default, the name needs a folder alias, or the inferred destination is already used by another project. Choose the path before creating directories, changing Git, or editing the client project. `get` exits `0` with the path, `1` when no default is saved, and `2` on a settings error. Treat `1` as unset and ask the user for a path; treat `2` as a blocker to using the default and surface it.
+Use a requirement path the user has specified or already confirmed for this operation. Otherwise read the machine-local default parent with `python3 scripts/requirements_root.py get` from the Skill directory and use `<default-parent>/<requirement-folder-name>`. Use the project name as the folder name when it is a valid single component. Apply a saved default without asking again; confirm the path only when there is no saved default, the name needs a folder alias, or the inferred destination is already used by another project. A path supplied for the requested project overrides the saved default for that operation. Choose the path before creating directories, changing Git, or editing the client project. `get` exits `0` with the path, `1` when no default is saved, and `2` on a settings error. Treat `1` as unset and ask the user for a path; treat `2` as a blocker to using the default and surface it.
 
-When asked to set the default parent, run `python3 scripts/requirements_root.py set "<absolute-path>"` on the client host as the user's account. The path must be a directory that is neither a filesystem root nor the home directory itself. It stores the setting in `$XDG_CONFIG_HOME/agent-client-projects/config.json` or `~/.config/agent-client-projects/config.json`, outside Git worktrees. Apply the saved default to future operations that need a path. An explicit per-project path applies to that operation. When asked to clear the default parent, run `python3 scripts/requirements_root.py unset`; it exits `1` when no default was saved.
+When asked to set the default parent, run `python3 scripts/requirements_root.py set "<absolute-path>"` on the client host as the user's account. The path must be a directory that is neither a filesystem root nor the home directory itself. It stores the setting in `$XDG_CONFIG_HOME/agent-client-projects/config.json` or `~/.config/agent-client-projects/config.json`, outside Git worktrees. Apply the saved default to future operations that need a path. When asked to clear the default parent, run `python3 scripts/requirements_root.py unset`; it exits `1` when no default was saved.
