@@ -1,15 +1,64 @@
 """Regression tests for the machine-local requirement parent settings."""
 
 from pathlib import Path
+import importlib.util
 import json
+import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills/agent-client-projects/scripts/requirements_root.py"
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location("requirements_root", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+MODULE = load_script()
+
+
+class SettingsLocationTests(unittest.TestCase):
+    def test_xdg_config_home_wins_on_every_platform(self):
+        for platform in ("linux", "darwin", "win32"):
+            with self.subTest(platform=platform):
+                path = MODULE.settings_file({"XDG_CONFIG_HOME": "/tmp/xdg"}, platform)
+                self.assertEqual(
+                    path,
+                    Path("/tmp/xdg").resolve() / "agent-client-projects/config.json",
+                )
+
+    def test_windows_uses_appdata_without_xdg(self):
+        with tempfile.TemporaryDirectory(prefix="requirements-root-appdata-") as temp:
+            path = MODULE.settings_file({"APPDATA": temp}, "win32")
+            self.assertEqual(
+                path,
+                Path(temp).resolve() / "agent-client-projects/config.json",
+            )
+
+    def test_windows_requires_appdata(self):
+        with self.assertRaisesRegex(ValueError, "APPDATA"):
+            MODULE.settings_file({}, "win32")
+
+    def test_posix_falls_back_to_home_config(self):
+        with tempfile.TemporaryDirectory(prefix="requirements-root-home-") as temp:
+            with mock.patch.object(pathlib.Path, "home", return_value=Path(temp)):
+                path = MODULE.settings_file({}, "linux")
+            self.assertEqual(
+                path,
+                (Path(temp) / ".config").resolve() / "agent-client-projects/config.json",
+            )
+
+    def test_relative_base_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "absolute path"):
+            MODULE.settings_file({"XDG_CONFIG_HOME": "relative/config"}, "linux")
 
 
 class RequirementsRootTests(unittest.TestCase):
@@ -139,6 +188,51 @@ class RequirementsRootTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(message, result.stderr)
                 self.assertIn(str(self.config), result.stderr)
+
+    def test_check_accepts_a_clean_requirement_root(self):
+        target = self.root / "requirements/bluetooth-reconnect"
+        result = self.run_script("check", str(target))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(target.resolve()))
+        self.assertFalse(target.exists())
+
+    def test_check_rejects_roots_inside_a_git_worktree(self):
+        repository = self.root / "repository"
+        (repository / ".git").mkdir(parents=True)
+        for argument in (str(repository), str(repository / "requirements")):
+            with self.subTest(argument=argument):
+                result = self.run_script("check", argument)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("outside Git worktrees", result.stderr)
+
+    def test_check_rejects_root_home_and_files(self):
+        file_path = self.root / "not-a-directory"
+        file_path.write_text("x\n", encoding="utf-8")
+        for argument, message in (
+            ("/", "filesystem root"),
+            (str(self.home), "home directory"),
+            (str(file_path), "is not a directory"),
+        ):
+            with self.subTest(argument=argument):
+                result = self.run_script("check", argument)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
+    def test_check_does_not_depend_on_settings_location(self):
+        result = self.run_script(
+            "check",
+            str(self.root / "requirements"),
+            config_home="relative/config",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_set_rejects_default_parent_inside_git_worktree(self):
+        repository = self.root / "repository"
+        (repository / ".git").mkdir(parents=True)
+        result = self.run_script("set", str(repository / "requirements"))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("outside Git worktrees", result.stderr)
+        self.assertFalse(self.config.exists())
 
     def test_read_revalidates_a_stored_destination(self):
         self.config.parent.mkdir(parents=True)

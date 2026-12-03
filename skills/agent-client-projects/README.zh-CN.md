@@ -11,17 +11,17 @@
 - 「修复『glasses 通知需求』项目。把误挂载的仓库主目录换成从主工作树派生的 worktree，把分散的 worktree 移到同一个需求目录。发现任何受影响的工作树有未提交改动就暂停。」
 - 「把本机需求项目的默认父目录设为 `~/requirements`。」
 
-Git 仓库项目打开仓库的主工作树。需求项目把每个链接工作树作为来源文件夹挂载，这些 worktree 都从仓库主工作树派生，磁盘上放在同一个需求目录下。并行需求可以各自使用同一仓库的独立 worktree。你可以为每个仓库指定已有分支或起始引用。
+Git 仓库项目打开仓库的主工作树。需求项目把每个链接工作树作为来源文件夹挂载，这些 worktree 都从仓库主工作树派生，永远不是主工作目录本身。需求目录必须位于任何 Git 工作树之外。请求中的第一个来源默认作为主来源，除非你另行指定。如果你指定的分支已在主工作树检出，Skill 会以需求目录名新建分支；该名称不合法或已被占用时会先询问。主工作树里未提交的改动不会带进新 worktree，Skill 会报告每个 worktree 的起始提交。
 
 worktree 默认使用 `<需求根目录>/<仓库主工作目录名>`，例如 `bluetooth-reconnect/android` 和 `settings-redesign/android`。同一个需求里遇到仓库目录重名时，可以加仓库所属组织或账号前缀，例如 `mobile--android` 和 `platform--android`。前缀仍无法区分，或同一仓库需要两个 worktree 时，可以指定唯一的目录别名。
 
 在需求项目中以 **Local** 模式开始聊天，就可以沿用已有的 worktree。
 
-修复前，Skill 会检查当前项目挂载的每个工作树，以及选作替换项的已有 worktree。发现已暂存、未暂存或未跟踪的改动就暂停。检查通过后，可以迁移干净的链接工作树并保留 Git 登记，再更新原项目的来源文件夹。
+修复前，Skill 会检查当前项目挂载的每个工作树，以及选作替换项的已有 worktree。发现已暂存、未暂存或未跟踪的改动就暂停。检查通过后，可以迁移干净的链接工作树并保留 Git 登记，再更新原项目的来源文件夹。被其它项目引用的 worktree 不会被移动，Skill 会为当前需求另建一个 worktree。
 
-默认父目录设为 `~/requirements` 后，「glasses 通知需求」可使用 `~/requirements/glasses 通知需求`，无需再次询问；你也可以为单次操作指定其他路径，它会覆盖默认值。如果既未指定项目路径，也没保存默认父目录，Skill 会先请你确定放在哪里。配置保存在本机的 `$XDG_CONFIG_HOME/agent-client-projects/config.json` 或 `~/.config/agent-client-projects/config.json`。可以用 `unset` 清除已保存的默认值；`set` 会拒绝文件系统根目录和家目录本身。
+默认父目录设为 `~/requirements` 后，「glasses 通知需求」可使用 `~/requirements/glasses 通知需求`，无需再次询问；你也可以为单次操作指定其他路径，它会覆盖默认值。如果既未指定项目路径，也没保存默认父目录，Skill 会先请你确定放在哪里。配置保存在本机的 `$XDG_CONFIG_HOME/agent-client-projects/config.json`；Windows 上未设置该变量时保存在 `%APPDATA%\agent-client-projects\config.json`；其余情况保存在 `~/.config/agent-client-projects/config.json`。可以用 `unset` 清除已保存的默认值；`set` 会拒绝文件系统根目录、家目录本身，以及任何位于 Git 工作树内的路径。Windows 上请用 `python` 或 `py -3` 代替 `python3`。
 
-路径和 worktree 的校验规则见 [Skill 指令](SKILL.md)。客户端的具体操作随各自的 Agent 构建提供，当前构建覆盖 Codex 桌面端。
+路径和 worktree 的校验规则见 [Skill 指令](SKILL.md)。客户端的具体操作随各自的 Agent 构建提供，当前构建提供 Codex 适配层。
 
 ## 何时触发
 

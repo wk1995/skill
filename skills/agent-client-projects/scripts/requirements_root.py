@@ -12,11 +12,21 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-def settings_file() -> Path:
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
+def settings_file(environ=None, platform=None) -> Path:
+    values = os.environ if environ is None else environ
+    system = sys.platform if platform is None else platform
+    xdg = values.get("XDG_CONFIG_HOME")
+    if xdg:
+        base = Path(xdg)
+    elif system.startswith("win"):
+        appdata = values.get("APPDATA")
+        if not appdata:
+            raise ValueError("APPDATA must be set when XDG_CONFIG_HOME is unset on Windows")
+        base = Path(appdata)
+    else:
+        base = Path.home() / ".config"
     if not base.is_absolute():
-        raise ValueError("XDG_CONFIG_HOME must be an absolute path")
+        raise ValueError("The settings base directory must be an absolute path")
     return (base / "agent-client-projects").resolve() / "config.json"
 
 
@@ -36,11 +46,11 @@ def directory_path(value: str) -> Path:
     return path
 
 
-def ensure_config_outside_git(directory: Path) -> None:
+def ensure_outside_git(directory: Path, message: str) -> None:
     for ancestor in (directory, *directory.parents):
         marker = ancestor / ".git"
         if marker.exists() or marker.is_symlink():
-            raise ValueError("The settings directory must be outside Git worktrees")
+            raise ValueError(message)
 
 
 def main() -> int:
@@ -50,11 +60,19 @@ def main() -> int:
     setter = commands.add_parser("set", help="save a default parent path")
     setter.add_argument("directory")
     commands.add_parser("unset", help="remove the saved default, or exit 1 if unset")
+    checker = commands.add_parser("check", help="validate a requirement root, or exit 2 if unusable")
+    checker.add_argument("directory")
     args = parser.parse_args()
 
     try:
+        if args.command == "check":
+            path = directory_path(args.directory)
+            ensure_outside_git(path, "The requirement root must be outside Git worktrees")
+            print(path)
+            return 0
+
         config = settings_file()
-        ensure_config_outside_git(config.parent)
+        ensure_outside_git(config.parent, "The settings directory must be outside Git worktrees")
         if config.is_symlink() or (config.exists() and not config.is_file()):
             raise ValueError(f"The settings file must be a regular file: {config}")
         if args.command == "get":
@@ -81,6 +99,7 @@ def main() -> int:
             return 0
 
         path = directory_path(args.directory)
+        ensure_outside_git(path, "The default requirement parent must be outside Git worktrees")
         config.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=config.parent) as tmp:
             staged = Path(tmp) / config.name
