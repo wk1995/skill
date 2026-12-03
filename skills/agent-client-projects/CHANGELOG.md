@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Add read-only audits of registered source folders and proposed worktree migrations.
+- Verify Codex source changes against the active desktop registration, including after a manual update.
+- Support directory aliases independently of project display names and document branch selection for repairs.
+- Verify initialized submodules, including nested ones, in replacement worktrees. Keep the repair pause on uncommitted changes.
+
 ## [0.0.1] - 2026-12-03
 
 - Change-Type: initial
