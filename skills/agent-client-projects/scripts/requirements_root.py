@@ -8,8 +8,42 @@ import argparse
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 from tempfile import TemporaryDirectory
+
+
+def is_same_path(left: Path, right: Path) -> bool:
+    if left == right:
+        return True
+    try:
+        return left.samefile(right)
+    except OSError:
+        return False
+
+
+def ensure_usable_directory_chain(candidate: Path, label: str) -> None:
+    for node in reversed((candidate, *candidate.parents)):
+        try:
+            info = os.lstat(node)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                target = os.stat(node)
+            except FileNotFoundError as error:
+                raise ValueError(f"{label} uses a dangling symlink: {node}") from error
+            if not stat.S_ISDIR(target.st_mode):
+                raise ValueError(f"{label} is not a directory: {node}")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"{label} is not a directory: {node}")
+
+
+def ensure_outside_git(directory: Path, message: str) -> None:
+    for ancestor in (directory, *directory.parents):
+        marker = ancestor / ".git"
+        if marker.exists() or marker.is_symlink():
+            raise ValueError(message)
 
 
 def settings_file(environ=None, platform=None) -> Path:
@@ -27,30 +61,26 @@ def settings_file(environ=None, platform=None) -> Path:
         base = Path.home() / ".config"
     if not base.is_absolute():
         raise ValueError("The settings base directory must be an absolute path")
-    return (base / "agent-client-projects").resolve() / "config.json"
+    settings_dir = base / "agent-client-projects"
+    ensure_usable_directory_chain(settings_dir, "The settings directory")
+    resolved_dir = settings_dir.resolve()
+    ensure_usable_directory_chain(resolved_dir, "The settings directory")
+    return resolved_dir / "config.json"
 
 
-def directory_path(value: str) -> Path:
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        raise ValueError("The default requirement parent must be an absolute path")
-    path = path.resolve()
-    if path == Path(path.anchor):
-        raise ValueError("The default requirement parent must not be a filesystem root")
-    if path == Path.home().resolve():
-        raise ValueError(
-            "The default requirement parent must not be the home directory; use a subdirectory"
-        )
-    if path.exists() and not path.is_dir():
-        raise ValueError(f"The default requirement parent is not a directory: {path}")
+def directory_path(value: str, label: str = "The default requirement parent") -> Path:
+    raw = Path(value).expanduser()
+    if not raw.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
+    ensure_usable_directory_chain(raw, label)
+    path = raw.resolve()
+    ensure_usable_directory_chain(path, label)
+    if is_same_path(path, Path(path.anchor)):
+        raise ValueError(f"{label} must not be a filesystem root")
+    if is_same_path(path, Path.home().resolve()):
+        raise ValueError(f"{label} must not be the home directory; use a subdirectory")
+    ensure_outside_git(path, f"{label} must be outside Git worktrees")
     return path
-
-
-def ensure_outside_git(directory: Path, message: str) -> None:
-    for ancestor in (directory, *directory.parents):
-        marker = ancestor / ".git"
-        if marker.exists() or marker.is_symlink():
-            raise ValueError(message)
 
 
 def main() -> int:
@@ -66,8 +96,7 @@ def main() -> int:
 
     try:
         if args.command == "check":
-            path = directory_path(args.directory)
-            ensure_outside_git(path, "The requirement root must be outside Git worktrees")
+            path = directory_path(args.directory, label="The requirement root")
             print(path)
             return 0
 
@@ -87,7 +116,7 @@ def main() -> int:
             value = settings.get("default_requirements_root") if isinstance(settings, dict) else None
             if not isinstance(value, str) or not value:
                 raise ValueError(f"Missing or invalid default_requirements_root in {config}")
-            print(directory_path(value))
+            print(directory_path(value, label="The default requirement parent"))
             return 0
 
         if args.command == "unset":
@@ -98,8 +127,7 @@ def main() -> int:
             print(f"Removed {config}")
             return 0
 
-        path = directory_path(args.directory)
-        ensure_outside_git(path, "The default requirement parent must be outside Git worktrees")
+        path = directory_path(args.directory, label="The default requirement parent")
         config.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=config.parent) as tmp:
             staged = Path(tmp) / config.name
