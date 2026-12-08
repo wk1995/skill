@@ -11,12 +11,12 @@
 - Compatibility: Introduces a provisional workflow for local projects. Existing Skills require no migration.
 - Add read-only audits of registered source folders and proposed worktree migrations.
 - Define repository-based worktree folder names, owner prefixes for name collisions, directory aliases independent of project display names, and reuse of matching existing folders.
-- Repair existing requirement projects by replacing main checkouts, moving eligible clean worktrees by default unless the user opts out, preflighting locked worktrees and initialized submodules before relocation, and updating sources in place. Pause before mutation when any affected checkout has uncommitted changes, and complete Git repair when desktop source editing is unavailable while reporting the pending manual switch.
+- Repair existing requirement projects by replacing main checkouts, moving eligible clean worktrees by default unless the user opts out, preflighting locked worktrees and initialized or residual submodule metadata (`<worktree-gitdir>/modules`) before forward or recovery relocations, and updating sources in place. Pause before mutation when any affected checkout has uncommitted changes, and complete Git repair when desktop source editing is unavailable while reporting the pending manual switch.
 - Verify initialized submodules, including nested ones, in replacement worktrees.
 - Verify Codex source changes against the active desktop registration, including after a manual update.
 - Persist a machine-local default requirement parent outside Git worktrees. Require a project path when the user has supplied no default.
-- Document the settings exit-code contract, add `unset`, and reject a filesystem root, the home directory (including case-only aliases), non-directory ancestors, and dangling symlinks across `check`, `set`, and `get`.
-- Require case-alias detection through directory listings, null-delimited `git worktree list --porcelain -z` parsing, and full commit IDs for detached worktrees.
+- Document the settings exit-code contract, add `unset`, and reject a filesystem root, the home directory (including case-only aliases), non-directory ancestors, and dangling symlinks across `check`, `set`, `get`, and resolved settings directories.
+- Require bidirectional non-nesting checks, case-alias detection through directory listings, null-delimited `git worktree list --porcelain -z` parsing, and full commit IDs for detached worktrees.
 - Describe the Skill as client-neutral; client-specific registration steps stay in each Agent build.
 - Require every requirement project source to be a linked worktree created from the main working tree, replacing any attached main checkout.
 - Apply a saved default parent without asking again; a per-project path still overrides it.

@@ -46,6 +46,20 @@ def ensure_outside_git(directory: Path, message: str) -> None:
             raise ValueError(message)
 
 
+def validate_directory_path(raw: Path, label: str) -> Path:
+    if not raw.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
+    ensure_usable_directory_chain(raw, label)
+    path = raw.resolve()
+    ensure_usable_directory_chain(path, label)
+    if is_same_path(path, Path(path.anchor)):
+        raise ValueError(f"{label} must not be a filesystem root")
+    if is_same_path(path, Path.home().resolve()):
+        raise ValueError(f"{label} must not be the home directory; use a subdirectory")
+    ensure_outside_git(path, f"{label} must be outside Git worktrees")
+    return path
+
+
 def settings_file(environ=None, platform=None) -> Path:
     values = os.environ if environ is None else environ
     system = sys.platform if platform is None else platform
@@ -61,26 +75,15 @@ def settings_file(environ=None, platform=None) -> Path:
         base = Path.home() / ".config"
     if not base.is_absolute():
         raise ValueError("The settings base directory must be an absolute path")
-    settings_dir = base / "agent-client-projects"
-    ensure_usable_directory_chain(settings_dir, "The settings directory")
-    resolved_dir = settings_dir.resolve()
-    ensure_usable_directory_chain(resolved_dir, "The settings directory")
+    resolved_dir = validate_directory_path(
+        base / "agent-client-projects",
+        "The settings directory",
+    )
     return resolved_dir / "config.json"
 
 
 def directory_path(value: str, label: str = "The default requirement parent") -> Path:
-    raw = Path(value).expanduser()
-    if not raw.is_absolute():
-        raise ValueError(f"{label} must be an absolute path")
-    ensure_usable_directory_chain(raw, label)
-    path = raw.resolve()
-    ensure_usable_directory_chain(path, label)
-    if is_same_path(path, Path(path.anchor)):
-        raise ValueError(f"{label} must not be a filesystem root")
-    if is_same_path(path, Path.home().resolve()):
-        raise ValueError(f"{label} must not be the home directory; use a subdirectory")
-    ensure_outside_git(path, f"{label} must be outside Git worktrees")
-    return path
+    return validate_directory_path(Path(value).expanduser(), label)
 
 
 def main() -> int:
@@ -101,7 +104,6 @@ def main() -> int:
             return 0
 
         config = settings_file()
-        ensure_outside_git(config.parent, "The settings directory must be outside Git worktrees")
         if config.is_symlink() or (config.exists() and not config.is_file()):
             raise ValueError(f"The settings file must be a regular file: {config}")
         if args.command == "get":

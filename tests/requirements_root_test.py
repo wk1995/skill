@@ -430,6 +430,88 @@ class RequirementsRootTests(unittest.TestCase):
                     self.assertIn(message, result.stderr)
                     self.assertFalse(missing_target.exists())
 
+    def test_rejects_settings_directory_resolving_to_home_or_root_and_preserves_files(self):
+        home_config = self.home / "config.json"
+        unrelated = json.dumps({"default_requirements_root": str(self.root / "requirements")}) + "\n"
+        home_config.write_text(unrelated, encoding="utf-8")
+
+        home_link_cfg = self.root / "cfg-to-home"
+        home_link_cfg.mkdir()
+        (home_link_cfg / "agent-client-projects").symlink_to(self.home)
+
+        root_link_cfg = self.root / "cfg-to-root"
+        root_link_cfg.mkdir()
+        (root_link_cfg / "agent-client-projects").symlink_to(Path("/"))
+
+        for config_home, message in (
+            (home_link_cfg, "The settings directory must not be the home directory"),
+            (root_link_cfg, "The settings directory must not be a filesystem root"),
+        ):
+            for command in (("set", str(self.root / "other-requirements")), ("get",), ("unset",)):
+                with self.subTest(config_home=config_home.name, command=command[0]):
+                    result = self.run_script(*command, config_home=config_home)
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(message, result.stderr)
+                    self.assertTrue(home_config.is_file())
+                    self.assertEqual(home_config.read_text(encoding="utf-8"), unrelated)
+
+            checked = self.run_script(
+                "check",
+                str(self.root / "clean-requirement"),
+                config_home=config_home,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_rejects_settings_directory_case_alias_of_home_via_samefile(self):
+        alias_home = self.root / "HOME-SETTINGS-ALIAS"
+        alias_home.mkdir()
+        cfg = self.root / "cfg-samefile-home"
+        cfg.mkdir()
+        (cfg / "agent-client-projects").symlink_to(alias_home)
+
+        real_home = self.home.resolve()
+        real_alias = alias_home.resolve()
+
+        def fake_samefile(path_self, other):
+            return (path_self == real_alias and other == real_home) or (
+                path_self == real_home and other == real_alias
+            )
+
+        with (
+            mock.patch.object(pathlib.Path, "home", return_value=self.home),
+            mock.patch.object(pathlib.Path, "samefile", autospec=True, side_effect=fake_samefile),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "The settings directory must not be the home directory"
+            ):
+                MODULE.settings_file({"XDG_CONFIG_HOME": str(cfg)}, "linux")
+
+    def test_rejects_native_case_alias_of_home_as_settings_directory(self):
+        upper_home = Path(str(self.home).upper())
+        if str(upper_home) == str(self.home) or not upper_home.exists():
+            self.skipTest("Filesystem is case-sensitive")
+        if not upper_home.samefile(self.home):
+            self.skipTest("Uppercase path does not alias HOME on this volume")
+
+        home_config = self.home / "config.json"
+        unrelated = '{"keep": true}\n'
+        home_config.write_text(unrelated, encoding="utf-8")
+
+        cfg = self.root / "cfg-upper-home"
+        cfg.mkdir()
+        (cfg / "agent-client-projects").symlink_to(upper_home)
+
+        for command in (("set", str(self.root / "requirements")), ("get",), ("unset",)):
+            with self.subTest(command=command[0]):
+                result = self.run_script(*command, config_home=cfg)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("The settings directory must not be the home directory", result.stderr)
+                self.assertEqual(home_config.read_text(encoding="utf-8"), unrelated)
+
+        checked = self.run_script("check", str(self.root / "clean-requirement"), config_home=cfg)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
