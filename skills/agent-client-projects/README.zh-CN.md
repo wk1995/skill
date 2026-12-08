@@ -18,7 +18,7 @@ worktree 默认使用 `<需求根目录>/<仓库主工作目录名>`，例如 `b
 
 在需求项目中以 **Local** 模式开始聊天，就可以沿用已有的 worktree。
 
-修复前，Skill 会检查当前项目挂载的每个工作树，以及选作替换项的已有 worktree。切换来源前会验证所需的已初始化子模块，包括嵌套子模块。发现已暂存、未暂存或未跟踪的改动就暂停。检查通过后，可以迁移干净的链接工作树并保留 Git 登记，再更新原项目的来源文件夹。被其它项目引用的 worktree 不会被移动，Skill 会为当前需求另建一个 worktree。
+修复前，Skill 会检查当前项目挂载的每个工作树，以及选作替换项的已有 worktree。切换来源前会验证所需的已初始化子模块，包括嵌套子模块。发现已暂存、未暂存或未跟踪的改动就暂停。通过检查的 worktree 默认直接迁移。要保留原路径，可以明确说「不迁移已有 worktree」。桌面端无法更新来源时，Skill 会先完成 Git 修复，再列出需要手动切换的路径。被其他项目共用的 worktree 保留原路径，Skill 会为当前需求另建一个 worktree。
 
 默认父目录设为 `~/requirements` 后，「glasses 通知需求」可使用 `~/requirements/glasses 通知需求`，无需再次询问。单次操作指定的路径会覆盖默认值。可以保留项目显示名，并使用 `glasses-notifications` 之类的目录别名。如果既未指定项目路径，也没保存默认父目录，Skill 会先请你确定放在哪里。配置保存在本机的 `$XDG_CONFIG_HOME/agent-client-projects/config.json`；Windows 上未设置该变量时保存在 `%APPDATA%\agent-client-projects\config.json`；其余情况保存在 `~/.config/agent-client-projects/config.json`。可以用 `unset` 清除已保存的默认值；`set` 会拒绝文件系统根目录、家目录本身，以及任何位于 Git 工作树内的路径。Windows 上请用 `python` 或 `py -3` 代替 `python3`。
 

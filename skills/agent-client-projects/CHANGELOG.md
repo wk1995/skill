@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Move eligible clean worktrees by default during repair unless the user opts out. Complete Git repair when desktop source editing is unavailable and report the pending manual switch.
 - Add read-only audits of registered source folders and proposed worktree migrations.
 - Verify Codex source changes against the active desktop registration, including after a manual update.
 - Support directory aliases independently of project display names and document branch selection for repairs.
