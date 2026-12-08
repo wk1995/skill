@@ -6,8 +6,8 @@ Use a supported project-creation action if the current client exposes one. Other
 
 After saving, verify the project name and complete source set in the active desktop registration. Reopen **Edit project** or use an equivalent supported read action. If an app-server readback shows new roots while the active desktop registration still reports old paths, report that the worktrees are ready and the desktop switch is pending. When the user updates the desktop manually, re-read the full set and check for missing, extra, or duplicate paths. Use the verified registration to resume an interrupted attempt.
 
-For repairs, open **Edit project** on the existing local project and record its current sources and primary folder. Once the Git checks pass, add the verified replacements, set the mapped primary, and remove the obsolete source entries from the project settings. Save and reopen the same project to verify the final sources. Use the project settings' source removal action, which changes the folder reference in the project.
+For repairs, use **Edit project** or a supported read action to record the existing local project's sources and primary folder. After the Git repair and verification, add the verified replacements, set the mapped primary, and remove the obsolete source entries from the project settings. Save and reopen the same project to verify the final sources. Use the project settings' source removal action to remove folder references.
 
-If a supported desktop write action is unavailable, report the pending step with the exact project name and full replacement paths. Use supported client actions for registration and leave private client state files and databases alone.
+If a supported desktop write action is unavailable, finish the authorized Git repair and report the pending desktop switch with the exact project name, full replacement paths, and primary source. Use supported client actions for registration and leave private client state files and databases alone.
 
 [Open a local project in Codex](https://learn.chatgpt.com/training/codex-lab/index.html?step=project) · [Projects and chats](https://learn.chatgpt.com/docs/projects)
