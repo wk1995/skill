@@ -241,6 +241,195 @@ class RequirementsRootTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("filesystem root", result.stderr)
 
+    def test_get_rejects_stored_destination_that_becomes_git_worktree(self):
+        target = self.root / "requirements"
+        target.mkdir()
+        saved = self.run_script("set", str(target))
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(self.run_script("get").returncode, 0)
+
+        (target / ".git").mkdir()
+        after_repo = self.run_script("get")
+        self.assertEqual(after_repo.returncode, 2, after_repo.stdout)
+        self.assertIn("The default requirement parent must be outside Git worktrees", after_repo.stderr)
+
+    def test_all_entry_points_reject_linked_worktree_and_git_symlink(self):
+        linked_worktree = self.root / "linked-worktree"
+        linked_worktree.mkdir()
+        (linked_worktree / ".git").write_text("gitdir: /tmp/fake-gitdir\n", encoding="utf-8")
+
+        git_repo = self.root / "git-repo"
+        (git_repo / ".git").mkdir(parents=True)
+        symlink_into_git = self.root / "link-into-git"
+        symlink_into_git.symlink_to(git_repo)
+
+        for candidate in (
+            linked_worktree,
+            linked_worktree / "requirements",
+            symlink_into_git,
+            symlink_into_git / "requirements",
+        ):
+            with self.subTest(candidate=candidate):
+                checked = self.run_script("check", str(candidate))
+                self.assertEqual(checked.returncode, 2, checked.stdout)
+                self.assertIn("The requirement root must be outside Git worktrees", checked.stderr)
+
+                saved = self.run_script("set", str(candidate))
+                self.assertEqual(saved.returncode, 2, saved.stdout)
+                self.assertIn("The default requirement parent must be outside Git worktrees", saved.stderr)
+                self.assertFalse(self.config.exists())
+
+                self.config.parent.mkdir(parents=True, exist_ok=True)
+                self.config.write_text(
+                    json.dumps({"default_requirements_root": str(candidate)}),
+                    encoding="utf-8",
+                )
+                read = self.run_script("get")
+                self.assertEqual(read.returncode, 2, read.stdout)
+                self.assertIn("The default requirement parent must be outside Git worktrees", read.stderr)
+                self.config.unlink()
+
+    def test_all_entry_points_reject_non_directory_ancestors_and_dangling_symlinks(self):
+        regular_file = self.root / "regular-file"
+        regular_file.write_text("x\n", encoding="utf-8")
+        symlink_to_file = self.root / "symlink-to-file"
+        symlink_to_file.symlink_to(regular_file)
+        dangling_symlink = self.root / "dangling-symlink"
+        dangling_symlink.symlink_to(self.root / "missing-target")
+
+        cases = (
+            (regular_file / "child", "is not a directory"),
+            (symlink_to_file, "is not a directory"),
+            (symlink_to_file / "child", "is not a directory"),
+            (dangling_symlink, "dangling symlink"),
+            (dangling_symlink / "child", "dangling symlink"),
+        )
+        for candidate, message in cases:
+            with self.subTest(candidate=candidate):
+                checked = self.run_script("check", str(candidate))
+                self.assertEqual(checked.returncode, 2, checked.stdout)
+                self.assertIn("The requirement root", checked.stderr)
+                self.assertIn(message, checked.stderr)
+
+                saved = self.run_script("set", str(candidate))
+                self.assertEqual(saved.returncode, 2, saved.stdout)
+                self.assertIn("The default requirement parent", saved.stderr)
+                self.assertIn(message, saved.stderr)
+                self.assertFalse(self.config.exists())
+
+                self.config.parent.mkdir(parents=True, exist_ok=True)
+                self.config.write_text(
+                    json.dumps({"default_requirements_root": str(candidate)}),
+                    encoding="utf-8",
+                )
+                read = self.run_script("get")
+                self.assertEqual(read.returncode, 2, read.stdout)
+                self.assertIn("The default requirement parent", read.stderr)
+                self.assertIn(message, read.stderr)
+                self.config.unlink()
+
+    def test_failed_set_preserves_existing_valid_config(self):
+        valid = self.root / "valid-requirements"
+        initial = self.run_script("set", str(valid))
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        before = self.config.read_text(encoding="utf-8")
+
+        regular_file = self.root / "blocker"
+        regular_file.write_text("x\n", encoding="utf-8")
+        dangling = self.root / "dangling"
+        dangling.symlink_to(self.root / "absent")
+
+        for invalid in (str(regular_file / "child"), str(dangling), "/", str(self.home)):
+            with self.subTest(invalid=invalid):
+                result = self.run_script("set", invalid)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertEqual(self.config.read_text(encoding="utf-8"), before)
+
+        self.assertEqual(self.run_script("get").stdout.strip(), str(valid.resolve()))
+
+    def test_valid_symlink_to_clean_directory_is_accepted_and_resolved(self):
+        real_dir = self.root / "real-requirements"
+        real_dir.mkdir()
+        link = self.root / "link-requirements"
+        link.symlink_to(real_dir)
+
+        checked = self.run_script("check", str(link))
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(checked.stdout.strip(), str(real_dir.resolve()))
+
+        saved = self.run_script("set", str(link))
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(saved.stdout.strip(), str(real_dir.resolve()))
+        self.assertEqual(self.run_script("get").stdout.strip(), str(real_dir.resolve()))
+
+    def test_rejects_home_directory_case_alias_via_samefile(self):
+        alias = self.root / "HOME-ALIAS"
+        alias.mkdir()
+        real_home = self.home.resolve()
+        real_alias = alias.resolve()
+
+        def fake_samefile(path_self, other):
+            return (path_self == real_alias and other == real_home) or (
+                path_self == real_home and other == real_alias
+            )
+
+        with (
+            mock.patch.object(pathlib.Path, "home", return_value=self.home),
+            mock.patch.object(pathlib.Path, "samefile", autospec=True, side_effect=fake_samefile),
+        ):
+            with self.assertRaisesRegex(ValueError, "must not be the home directory"):
+                MODULE.directory_path(str(alias), label="The requirement root")
+
+    def test_rejects_native_case_alias_of_home_on_case_insensitive_volume(self):
+        upper_home = Path(str(self.home).upper())
+        if str(upper_home) == str(self.home) or not upper_home.exists():
+            self.skipTest("Filesystem is case-sensitive")
+        if not upper_home.samefile(self.home):
+            self.skipTest("Uppercase path does not alias HOME on this volume")
+
+        checked = self.run_script("check", str(upper_home))
+        self.assertEqual(checked.returncode, 2, checked.stdout)
+        self.assertIn("The requirement root must not be the home directory", checked.stderr)
+
+        saved = self.run_script("set", str(upper_home))
+        self.assertEqual(saved.returncode, 2, saved.stdout)
+        self.assertIn("The default requirement parent must not be the home directory", saved.stderr)
+        self.assertFalse(self.config.exists())
+
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(
+            json.dumps({"default_requirements_root": str(upper_home)}),
+            encoding="utf-8",
+        )
+        read = self.run_script("get")
+        self.assertEqual(read.returncode, 2, read.stdout)
+        self.assertIn("The default requirement parent must not be the home directory", read.stderr)
+
+    def test_rejects_dangling_or_non_directory_settings_directory(self):
+        missing_target = self.root / "never-create-this"
+        dangling_config_home = self.root / "dangling-config-home"
+        dangling_config_home.symlink_to(missing_target)
+
+        regular_config_home = self.root / "regular-config-home"
+        regular_config_home.write_text("x\n", encoding="utf-8")
+
+        dangling_subdir_home = self.root / "dangling-subdir-home"
+        dangling_subdir_home.mkdir()
+        (dangling_subdir_home / "agent-client-projects").symlink_to(missing_target)
+
+        for config_home, message in (
+            (dangling_config_home, "dangling symlink"),
+            (regular_config_home, "is not a directory"),
+            (dangling_subdir_home, "dangling symlink"),
+        ):
+            for command in (("set", str(self.root / "requirements")), ("get",), ("unset",)):
+                with self.subTest(config_home=config_home.name, command=command[0]):
+                    result = self.run_script(*command, config_home=config_home)
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertIn("The settings directory", result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(missing_target.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
