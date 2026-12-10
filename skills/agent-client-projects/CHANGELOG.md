@@ -2,7 +2,8 @@
 
 ## [Unreleased]
 
-- No unreleased changes.
+- Save and refresh a machine-local Git layout in each requirement project root. Record the primary source, linked worktree paths, main checkouts, branches, commits, upstream refs, and initialized submodules.
+- Recover missing worktrees and client source folders using a read-only preflight of the full saved layout, with safe handling of existing branches, detached commits, and stale registrations. Existing projects can capture a layout once their complete source set is verified.
 
 ## [0.0.1] - 2026-12-08
 

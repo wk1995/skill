@@ -8,6 +8,8 @@ After saving, verify the project name and complete source set in the active desk
 
 For repairs, use **Edit project** or a supported read action to record the existing local project's sources and primary folder. After the Git repair and verification, add the verified replacements, set the mapped primary, and remove the obsolete source entries from the project settings. Save and reopen the same project to verify the final sources. Use the project settings' source removal action to remove folder references.
 
+For recovery, reuse the original local project if it is still registered. If its source paths are already correct, reopen it after restoring the worktrees and verify the full set and primary. If the folders were removed from the project, re-add the recovered paths to that same project. Recreate the registration only when the original project no longer exists and recreation is in scope. A worktree attached to an individual chat does not update a project's source folders.
+
 If a supported desktop write action is unavailable, finish the authorized Git repair and report the pending desktop switch with the exact project name, full replacement paths, and primary source. Use supported client actions for registration and leave private client state files and databases alone.
 
 [Open a local project in Codex](https://learn.chatgpt.com/training/codex-lab/index.html?step=project) · [Projects and chats](https://learn.chatgpt.com/docs/projects)
