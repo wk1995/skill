@@ -1,0 +1,15 @@
+## Create or Repair a Local Project in Codex
+
+Use the Codex project listing to identify the existing local project and host. A listing that returns only one path verifies that path alone. Use **Edit project → Source folders** or a supported read action that exposes the full set for the same desktop registration. Match the project ID and host or verify the mapping if different interfaces use different IDs. A matching display name alone is insufficient.
+
+Use a supported project-creation action if the current client exposes one. Otherwise use the local desktop UI through available computer-use controls. Open the project creation flow from **Projects**, choose **Local**, enter the project name, and add the verified directories under **Source folders** before choosing **Create project**. For a requirement project, add each worktree root individually. If the client adds additional folders after creation, complete the source set through **Edit project**. Use the user's chosen primary worktree when specified; otherwise use the first source in the request order, since Codex uses the primary as the default working directory and for Git operations and automatic discovery of project instructions.
+
+After saving, verify the project name and complete source set in the active desktop registration. Reopen **Edit project** or use an equivalent supported read action. If an app-server readback shows new roots while the active desktop registration still reports old paths, report that the worktrees are ready and the desktop switch is pending. When the user updates the desktop manually, re-read the full set and check for missing, extra, or duplicate paths. Use the verified registration to resume an interrupted attempt.
+
+For repairs, use **Edit project** or a supported read action to record the existing local project's sources and primary folder. After the Git repair and verification, add the verified replacements, set the mapped primary, and remove the obsolete source entries from the project settings. Save and reopen the same project to verify the final sources. Use the project settings' source removal action to remove folder references.
+
+For recovery, reuse the original local project if it is still registered. If its source paths are already correct, reopen it after restoring the worktrees and verify the full set and primary. If the folders were removed from the project, re-add the recovered paths to that same project. Recreate the registration only when the original project no longer exists and recreation is in scope. A worktree attached to an individual chat does not update a project's source folders.
+
+If a supported desktop write action is unavailable, finish the authorized Git repair and report the pending desktop switch with the exact project name, full replacement paths, and primary source. Use supported client actions for registration and leave private client state files and databases alone.
+
+[Open a local project in Codex](https://learn.chatgpt.com/training/codex-lab/index.html?step=project) · [Projects and chats](https://learn.chatgpt.com/docs/projects)
