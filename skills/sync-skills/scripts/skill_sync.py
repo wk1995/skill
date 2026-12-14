@@ -477,7 +477,22 @@ def refresh_relationship_report(
         }
 
 
-def finish_mutation(args: argparse.Namespace, registry: dict[str, Any], result: dict[str, Any]) -> int:
+def finish_mutation(
+    args: argparse.Namespace,
+    registry: dict[str, Any],
+    result: dict[str, Any],
+    group: dict[str, Any] | None = None,
+    key: str | None = None,
+) -> int:
+    if group is not None and key is not None:
+        state_dir = Path(args.state_dir).expanduser().resolve()
+        if getattr(args, "prune_retired", False):
+            result.update(prune_retired_installs(
+                state_dir, key, group, project_root=relationship_project_root(args),
+            ))
+            group["updated_at"] = now_iso()
+            save_registry(state_dir, registry)
+        result.update(retired_install_state(group))
     code, report_result = refresh_relationship_report(args, registry)
     result.update(report_result)
     print(json.dumps(result, indent=2, sort_keys=True))
@@ -934,16 +949,20 @@ def command_status(args: argparse.Namespace) -> int:
     current = build_member_state(group)
     validate_group_members(group, current)
     digests = {info["digest"] for info in current.values()}
+    retired = retired_install_state(group)
     result = {
         "group": args.group,
         "sync_id": group_id(key, group),
         "name": group_name(key, group),
-        "clean": len(digests) <= 1 and not path_issues,
+        "clean": len(digests) <= 1 and not path_issues and not retired["orphaned_installs"],
         "members": current,
         "registered_agent_installs": {location_id: location
             for location_id, location in group.get("locations", {}).items()
             if location.get("kind") == "local"},
         "path_issues": path_issues,
+        "retired_installs": retired["retired_installs"],
+        "retired_paths": retired["retired_paths"],
+        "orphaned_installs": retired["orphaned_installs"],
         "role_urls": group.get("role_urls", {}),
         "skill_urls": group.get("skill_urls", []),
     }
@@ -1367,11 +1386,19 @@ def command_relationships(args: argparse.Namespace) -> int:
         )
     except RelationshipError as error:
         raise SystemExit(str(error)) from error
+    retired: dict[str, list[dict[str, Any]]] = {"retired_installs": [], "orphaned_installs": []}
+    for registered_group in registry.get("groups", {}).values():
+        if isinstance(registered_group, dict):
+            state = retired_install_state(registered_group)
+            retired["retired_installs"].extend(state["retired_installs"])
+            retired["orphaned_installs"].extend(state["orphaned_installs"])
     result = {
         "report_status": "fresh",
         "report_paths": paths,
         "input_fingerprint": report["input_fingerprint"],
         "summary": report["summary"],
+        "retired_installs": retired["retired_installs"],
+        "orphaned_installs": retired["orphaned_installs"],
     }
     print(json.dumps(result, indent=2, sort_keys=True))
     if args.strict:
@@ -1379,7 +1406,7 @@ def command_relationships(args: argparse.Namespace) -> int:
             status not in {"synced", "project-only"}
             for skill in report["skills"]
             for status in skill["statuses"]
-        ) or bool(report["issues"] or report["unlinked_local_skills"])
+        ) or bool(report["issues"] or report["unlinked_local_skills"] or retired["orphaned_installs"])
         return 2 if non_clean else 0
     return 0
 
@@ -1569,6 +1596,177 @@ def restore_agent_install_snapshot_rewrites(
         raise OSError("; ".join(failures))
 
 
+def retired_install_records(group: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return well-formed retired install records; malformed entries are ignored."""
+    records = group.get("retired_installs")
+    if not isinstance(records, list):
+        return []
+    return [
+        dict(record) for record in records
+        if isinstance(record, dict)
+        and isinstance(record.get("path"), str) and record["path"]
+        and isinstance(record.get("agent_id"), str) and record["agent_id"]
+    ]
+
+
+def registered_local_install_paths(group: dict[str, Any]) -> list[Path]:
+    """Every path this group still manages for a local Agent install."""
+    paths: list[Path] = []
+    locations = group.get("locations")
+    if isinstance(locations, dict):
+        for location in locations.values():
+            if isinstance(location, dict) and location.get("kind") == "local" and location.get("path"):
+                paths.append(Path(str(location["path"])))
+    roles = group.get("roles")
+    if isinstance(roles, dict) and roles.get("local"):
+        paths.append(Path(str(roles["local"])))
+    return paths
+
+
+def retired_install_is_registered(group: dict[str, Any], path: Path) -> bool:
+    return any(
+        paths_refer_to_same_location(path, registered)
+        for registered in registered_local_install_paths(group)
+    )
+
+
+def record_retired_install(
+    group: dict[str, Any], location_id: str, agent_id: str, path: Path, retired_at: str,
+) -> None:
+    """Record a path the group no longer manages so it can be reported and pruned."""
+    records = [
+        record for record in retired_install_records(group)
+        if not paths_refer_to_same_location(Path(record["path"]), path)
+    ]
+    records.append({
+        "location_id": location_id,
+        "agent_id": agent_id,
+        "path": normalized_absolute(path),
+        "retired_at": retired_at,
+        "reason": "location-path-replaced",
+    })
+    group["retired_installs"] = records
+
+
+def drop_reregistered_retired_installs(group: dict[str, Any]) -> None:
+    """Forget retired records whose path is registered again."""
+    kept = [
+        record for record in retired_install_records(group)
+        if not retired_install_is_registered(group, Path(record["path"]))
+    ]
+    if kept:
+        group["retired_installs"] = kept
+    else:
+        group.pop("retired_installs", None)
+
+
+def retired_install_state(group: dict[str, Any]) -> dict[str, Any]:
+    """Describe retired installs and the ones that still exist on disk."""
+    retired: list[dict[str, Any]] = []
+    orphaned: list[dict[str, Any]] = []
+    for record in retired_install_records(group):
+        path = Path(record["path"])
+        entry = dict(record)
+        entry["registered"] = retired_install_is_registered(group, path)
+        entry["exists"] = bool(path.exists() or path.is_symlink())
+        retired.append(entry)
+        if entry["exists"] and not entry["registered"]:
+            orphaned.append(entry)
+    return {
+        "retired_installs": retired,
+        "retired_paths": [entry["path"] for entry in retired],
+        "orphaned_installs": orphaned,
+    }
+
+
+def create_retired_install_snapshot(
+    state_dir: Path, group_key: str, agent_id: str, source: Path, retired_at: str | None,
+) -> str:
+    """Snapshot a retired install before it is deleted."""
+    validate_install_directory(source)
+    if path_is_within(state_dir, source) or path_is_within(source, state_dir):
+        raise SystemExit("snapshot state and Agent install must not overlap")
+    if not SYNC_ID.fullmatch(group_key) or not SYNC_ID.fullmatch(agent_id):
+        raise SystemExit("invalid Agent snapshot group or Agent ID")
+    base = utc_snapshot_id()
+    snapshot_id = f"{base}-retired"
+    snapshot_dir = state_dir / "snapshots" / group_key / snapshot_id
+    sequence = 2
+    while snapshot_dir.exists():
+        snapshot_id = f"{base}-retired-{sequence}"
+        snapshot_dir = state_dir / "snapshots" / group_key / snapshot_id
+        sequence += 1
+    snapshot_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        copy_skill_tree(source, snapshot_dir / f"local-{agent_id}", group_key)
+        manifest = {
+            "group": group_key,
+            "created_at": now_iso(),
+            "operation": "prune-retired-install",
+            "agent_id": agent_id,
+            "original_path": normalized_absolute(source),
+            "original_digest": relationship_digest_tree(source, sync_id=group_key),
+            "original_modes": execution_modes(source, sync_id=group_key),
+            "retired_at": retired_at,
+        }
+        (snapshot_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        if relationship_digest_tree(snapshot_dir / f"local-{agent_id}", sync_id=group_key) != manifest["original_digest"]:
+            raise SystemExit("retired install snapshot failed digest verification")
+        if execution_modes(snapshot_dir / f"local-{agent_id}", sync_id=group_key) != manifest["original_modes"]:
+            raise SystemExit("retired install snapshot failed executable permission verification")
+        return snapshot_id
+    except BaseException:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+        raise
+
+
+def prune_retired_installs(
+    state_dir: Path, group_key: str, group: dict[str, Any],
+    project_root: Path | None = None,
+) -> dict[str, Any]:
+    """Delete orphaned retired installs after a snapshot; nothing else is removed."""
+    pruned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    # Classify every record before the first mutation, so a rejected record can
+    # never leave an earlier one deleted without a report.
+    for record in retired_install_records(group):
+        path = Path(record["path"])
+        if retired_install_is_registered(group, path):
+            skipped.append({**record, "skip_reason": "registered-again"})
+            continue
+        if not (path.exists() or path.is_symlink()):
+            skipped.append({**record, "skip_reason": "absent"})
+            continue
+        if path.is_symlink() or not path.is_dir():
+            raise SystemExit(f"refusing to prune a non-directory or symbolic-link retired install: {path}")
+        if project_root is not None and (
+            path_is_within(path, project_root) or path_is_within(project_root, path)
+        ):
+            raise SystemExit(f"refusing to prune a retired install that overlaps the portable project: {path}")
+        if not (path / "SKILL.md").is_file():
+            raise SystemExit(f"refusing to prune a retired path without SKILL.md: {path}")
+        if read_skill_metadata(path).get("sync_id") != group_key:
+            raise SystemExit(f"refusing to prune a retired path for another Skill identity: {path}")
+        candidates.append(record)
+    for record in candidates:
+        path = Path(record["path"])
+        snapshot_id = create_retired_install_snapshot(
+            state_dir, group_key, str(record["agent_id"]), path, record.get("retired_at"),
+        )
+        shutil.rmtree(path)
+        pruned.append({**record, "snapshot": snapshot_id})
+    group.pop("retired_installs", None)
+    return {
+        "pruned_installs": pruned,
+        "skipped_retired_installs": skipped,
+        "pruned_paths": [entry["path"] for entry in pruned],
+    }
+
+
 def command_link_location(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).expanduser().resolve()
     registry_path = state_dir / "registry.json"
@@ -1715,6 +1913,15 @@ def command_link_location(args: argparse.Namespace) -> int:
                     ))
                 if location_id != args.location_id:
                     retired.append(location_id)
+                elif recorded_path and not same_path:
+                    # The same location ID now manages another path. Record the
+                    # abandoned install so status can report it instead of
+                    # silently leaving a second discoverable copy behind.
+                    record_retired_install(
+                        group, location_id,
+                        str(recorded.get("agent_id") or args.agent_id),
+                        recorded_path, now_iso(),
+                    )
         except BaseException as error:
             if snapshot_changes:
                 try:
@@ -1746,6 +1953,7 @@ def command_link_location(args: argparse.Namespace) -> int:
     locations[args.location_id] = location
     for location_id in retired:
         locations.pop(location_id, None)
+    drop_reregistered_retired_installs(group)
     registry["schema_version"] = max(2, int(registry.get("schema_version", 1)))
     operation_at = now_iso()
     group["updated_at"] = operation_at
@@ -1780,7 +1988,7 @@ def command_link_location(args: argparse.Namespace) -> int:
         "rewritten_snapshot_ids": sorted(set(rewritten_snapshot_ids)),
         "replaced": bool((existing and existing != location) or retired),
         "updated_at": operation_at,
-    })
+    }, group=group, key=key)
 
 
 def command_unlink_location(args: argparse.Namespace) -> int:
@@ -2288,7 +2496,7 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
                 "snapshot": None,
                 "status": "already-current",
                 "provenance": provenance,
-            })
+            }, group=group, key=key)
         if not args.discard_local_changes:
             raise SystemExit(
                 "local Agent install differs from its trusted build; the existing copy was preserved. "
@@ -2334,7 +2542,7 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
         "status": "reinstalled",
         "provenance": provenance,
         "updated_at": operation_at,
-    })
+    }, group=group, key=key)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2409,6 +2617,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Replace an existing location ID or same-path registration after validation. Same-path Agent identity migration is allowed only from a non-shared old root. Skill files are not modified.",
     )
+    link_location.add_argument(
+        "--prune-retired",
+        action="store_true",
+        help="After snapshotting, delete retired install paths this group no longer manages. Only a directory whose SKILL.md carries this group's metadata.sync_id is removed.",
+    )
     link_location.set_defaults(func=command_link_location)
 
     unlink_location = subparsers.add_parser(
@@ -2431,6 +2644,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--discard-local-changes",
         action="store_true",
         help="After snapshotting, replace a local install that differs from the trusted build.",
+    )
+    repair_install.add_argument(
+        "--prune-retired",
+        action="store_true",
+        help="After snapshotting, delete retired install paths this group no longer manages. Only a directory whose SKILL.md carries this group's metadata.sync_id is removed.",
     )
     repair_install.set_defaults(func=command_repair_agent_install)
 
