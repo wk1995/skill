@@ -487,7 +487,9 @@ def finish_mutation(
     if group is not None and key is not None:
         state_dir = Path(args.state_dir).expanduser().resolve()
         if getattr(args, "prune_retired", False):
-            result.update(prune_retired_installs(state_dir, key, group))
+            result.update(prune_retired_installs(
+                state_dir, key, group, project_root=relationship_project_root(args),
+            ))
             group["updated_at"] = now_iso()
             save_registry(state_dir, registry)
         result.update(retired_install_state(group))
@@ -1723,6 +1725,7 @@ def create_retired_install_snapshot(
 
 def prune_retired_installs(
     state_dir: Path, group_key: str, group: dict[str, Any],
+    project_root: Path | None = None,
 ) -> dict[str, Any]:
     """Delete orphaned retired installs after a snapshot; nothing else is removed."""
     pruned: list[dict[str, Any]] = []
@@ -1737,6 +1740,10 @@ def prune_retired_installs(
             continue
         if path.is_symlink() or not path.is_dir():
             raise SystemExit(f"refusing to prune a non-directory or symbolic-link retired install: {path}")
+        if project_root is not None and (
+            path_is_within(path, project_root) or path_is_within(project_root, path)
+        ):
+            raise SystemExit(f"refusing to prune a retired install that overlaps the portable project: {path}")
         if not (path / "SKILL.md").is_file():
             raise SystemExit(f"refusing to prune a retired path without SKILL.md: {path}")
         if read_skill_metadata(path).get("sync_id") != group_key:
