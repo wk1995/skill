@@ -3,7 +3,7 @@ name: sync-skills
 description: Use when linking, converting, synchronizing, inventorying, reporting, repairing Agent installs with source provenance and build freshness checks, versioning, auditing, or rolling back Skill copies across repository, project, machine-wide, or explicit external locations.
 metadata:
   sync_id: "sync-skills"
-  version: "0.4.0"
+  version: "0.5.0"
   urls:
     - type: repository
       value: https://github.com/wk1995/skill.git
@@ -150,6 +150,16 @@ Remove a named registry location without touching its files:
 python skills/sync-skills/scripts/skill_sync.py unlink-location my-skill-id \
   --location-id project:app-a
 ```
+
+When a local location starts managing another path, the abandoned install is recorded as a retired path instead of being left behind silently. This is the normal outcome of a Skill directory rename plus a retargeted location, where the old directory would otherwise stay discoverable under the previous name:
+
+```bash
+python skills/sync-skills/scripts/skill_sync.py link-location my-skill-id \
+  --location-id local:workbuddy --kind local --agent-id workbuddy \
+  --path ~/.workbuddy/skills/renamed-skill --replace --prune-retired
+```
+
+`link-location` and `repair-agent-install` report `retired_paths` and `orphaned_installs`; `status` reports the same and is not clean while an orphaned install exists. Without `--prune-retired` nothing is deleted. With it, each orphan is snapshotted under `snapshots/<sync-id>/` and removed only when its `SKILL.md` carries this group's `metadata.sync_id`; a copy for another identity, a symlink, or a path without `SKILL.md` stops the prune. Re-registering a retired path forgets the record instead of deleting the directory. `relationships` also lists orphans and `--strict` treats them as non-clean.
 
 Repair an already registered Agent installation from a trusted manifest-v2 build. Diverged local content is preserved unless replacement is explicitly authorized; authorized replacement is still snapshotted first:
 

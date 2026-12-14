@@ -98,6 +98,7 @@ python3 skills/sync-skills/scripts/skill_sync.py diff my-skill-id \
 
 - `status` shows registered roles, versions, digests, and divergence. A clean result covers only those roles; use `relationships` for named locations.
 - `status.registered_agent_installs` exposes registered Agent location metadata and saved provenance; `clean` still describes only the role copies.
+- `status.retired_installs` and `status.orphaned_installs` list install paths this group stopped managing, and `clean` is false while an abandoned copy still exists on disk. A retargeted `link-location` records the previous path instead of leaving a second discoverable copy behind; `--prune-retired` snapshots and deletes it only when its `SKILL.md` carries this group's `metadata.sync_id`.
 - `versions` shows observed versions and their creation/update times.
 - `snapshots` lists recovery points created before mutations.
 - `diff` compares snapshots, current roles, or explicit paths and reports added, removed, modified text, and modified binary files.
