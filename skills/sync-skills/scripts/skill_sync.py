@@ -1730,6 +1730,9 @@ def prune_retired_installs(
     """Delete orphaned retired installs after a snapshot; nothing else is removed."""
     pruned: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    # Classify every record before the first mutation, so a rejected record can
+    # never leave an earlier one deleted without a report.
     for record in retired_install_records(group):
         path = Path(record["path"])
         if retired_install_is_registered(group, path):
@@ -1748,6 +1751,9 @@ def prune_retired_installs(
             raise SystemExit(f"refusing to prune a retired path without SKILL.md: {path}")
         if read_skill_metadata(path).get("sync_id") != group_key:
             raise SystemExit(f"refusing to prune a retired path for another Skill identity: {path}")
+        candidates.append(record)
+    for record in candidates:
+        path = Path(record["path"])
         snapshot_id = create_retired_install_snapshot(
             state_dir, group_key, str(record["agent_id"]), path, record.get("retired_at"),
         )

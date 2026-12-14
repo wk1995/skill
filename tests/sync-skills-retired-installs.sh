@@ -9,6 +9,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -131,6 +132,28 @@ with tempfile.TemporaryDirectory() as raw_tmp:
     _, after = run(["--state-dir", str(state), "status", "demo"])
     assert after["orphaned_installs"] == [], after
     assert after["clean"] is True, after
+
+    # A rejected record must never delete an earlier valid one: validation has
+    # to finish for every record before the first removal.
+    guard_old = skill(tmp / "guard-a" / "demo", "demo", "demo")
+    guard_mid = tmp / "guard-b" / "demo"
+    shutil.copytree(guard_old, guard_mid)
+    guard_new = tmp / "guard-c" / "demo"
+    for target in (guard_old, guard_mid, guard_new):
+        run([
+            "--state-dir", str(state), "link-location", "demo",
+            "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(target), "--replace",
+        ])
+    shutil.rmtree(guard_mid)
+    os.symlink(guard_old, guard_mid)
+    rejects([
+        "--state-dir", str(state), "link-location", "demo",
+        "--location-id", "local:workbuddy", "--kind", "local",
+        "--agent-id", "workbuddy", "--path", str(guard_new), "--replace", "--prune-retired",
+    ], "symbolic-link")
+    assert agent_new.is_dir(), "a rejected prune must not delete an earlier candidate"
+    assert guard_old.is_dir(), "a rejected prune must not delete an earlier candidate"
 
 print("PASS: retired install paths are recorded, reported, and pruned only when authorized")
 PY
