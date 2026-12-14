@@ -8,7 +8,7 @@ All notable changes to this Skill are documented here.
 
 - Change-Type: fix
 - Summary: Replace the step-by-step restatement in both READMEs with purpose, usage, and trigger sections that link to `SKILL.md` and the contract, and publish the pending finalization, publication-policy, and tag-identity corrections under this release.
-- Compatibility: Documented triggers, non-triggers, procedure, inputs, outputs, and safety rules are unchanged; only README wording and the release record differ.
+- Compatibility: Documented triggers, non-triggers, procedure, inputs, outputs, and safety rules are unchanged; the release also carries corrections that restore previously documented behavior, and a repository that copied the earlier configuration template must apply its corrected visible-branch push setting.
 
 ### Documentation
 
