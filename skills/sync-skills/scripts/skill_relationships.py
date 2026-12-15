@@ -202,6 +202,8 @@ def validate_resolver(resolver: Any, label: str, environment: dict[str, str]) ->
         raw_path = resolver.get("path")
         if not isinstance(raw_path, str) or not raw_path:
             raise RelationshipError(f"{label}.path must be a non-empty string")
+        if "\\" in raw_path:
+            raise RelationshipError(f"{label}.path must use '/' path separators")
         relative = PurePosixPath(raw_path)
         if relative.is_absolute() or ".." in relative.parts or raw_path == ".":
             raise RelationshipError(f"{label}.path must be a safe home-relative path")
@@ -211,7 +213,7 @@ def validate_resolver(resolver: Any, label: str, environment: dict[str, str]) ->
         result = Path(home).joinpath(*relative.parts).absolute()
         return f"home-relative:{raw_path}", normalized_absolute(result), "resolved" if result.exists() else "missing-root"
     if resolver_type == "env":
-        if not set(resolver).issubset({"type", "name", "required"}):
+        if not set(resolver).issubset({"type", "name", "required", "path", "default_home"}):
             raise RelationshipError(f"{label} has unsupported fields")
         name = resolver.get("name")
         if not isinstance(name, str) or ENV_NAME.fullmatch(name) is None:
@@ -219,15 +221,49 @@ def validate_resolver(resolver: Any, label: str, environment: dict[str, str]) ->
         required = resolver.get("required", False)
         if not isinstance(required, bool):
             raise RelationshipError(f"{label}.required must be boolean")
+        relative = None
+        if "path" in resolver:
+            raw_relative = resolver.get("path")
+            if not isinstance(raw_relative, str) or not raw_relative:
+                raise RelationshipError(f"{label}.path must be a non-empty string")
+            if "\\" in raw_relative:
+                raise RelationshipError(f"{label}.path must use '/' path separators")
+            candidate = PurePosixPath(raw_relative)
+            if candidate.is_absolute() or ".." in candidate.parts or raw_relative == ".":
+                raise RelationshipError(f"{label}.path must be a safe relative path")
+            relative = candidate
+        default_home = None
+        if "default_home" in resolver:
+            default_home = resolver.get("default_home")
+            if not isinstance(default_home, str) or not default_home:
+                raise RelationshipError(f"{label}.default_home must be a non-empty string")
+            if "\\" in default_home:
+                raise RelationshipError(f"{label}.default_home must use '/' path separators")
+            candidate = PurePosixPath(default_home)
+            if candidate.is_absolute() or ".." in candidate.parts or default_home == ".":
+                raise RelationshipError(f"{label}.default_home must be a safe home-relative path")
+            if required:
+                raise RelationshipError(f"{label} cannot combine required env with default_home")
         raw_path = environment.get(name)
         if not raw_path:
             if required:
                 raise RelationshipError(f"required adapter root environment variable is not set: {name}")
+            if default_home is not None:
+                home = environment.get("HOME")
+                if not home or not Path(home).is_absolute():
+                    raise RelationshipError("HOME must be an absolute path to resolve adapter roots")
+                result = Path(home).joinpath(*PurePosixPath(default_home).parts).absolute()
+                return f"home-relative:{default_home}", normalized_absolute(result), (
+                    "resolved" if result.exists() else "missing-root"
+                )
             return f"env:{name}", None, "unresolved-root"
         path = Path(raw_path).expanduser()
         if not path.is_absolute():
             raise RelationshipError(f"adapter root environment variable must be absolute: {name}")
-        return f"env:{name}", normalized_absolute(path), "resolved" if path.exists() else "missing-root"
+        if relative is not None:
+            path = path.joinpath(*relative.parts)
+        resolver_name = f"env:{name}/{relative.as_posix()}" if relative is not None else f"env:{name}"
+        return resolver_name, normalized_absolute(path), "resolved" if path.exists() else "missing-root"
     raise RelationshipError(f"{label}.type must be 'home-relative' or 'env'")
 
 
