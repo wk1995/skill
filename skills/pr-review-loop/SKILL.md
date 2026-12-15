@@ -3,7 +3,7 @@ name: pr-review-loop
 description: Review a specific pull request. Run the fix, commit, push, and re-review loop when the authenticated account is the pull-request author and either a project-scoped policy or Skill applies or a machine-wide policy lists the pull-request repository. The independent comment switch controls PR comments; max_rounds controls review cycles, with zero allowing one read-only review. Every posted comment carries the platform and model marker. The fix loop has review-cycle and retry limits. Use for requests to review a named pull request or continue its review. Do not use for a local-only report, a request forbidding both comments and code changes, or pull-request administration.
 metadata:
   sync_id: "pr-review-loop"
-  version: "1.0.0"
+  version: "1.1.0"
   urls:
     - type: repository
       value: https://github.com/wk1995/skill.git
@@ -228,10 +228,29 @@ Every artifact this loop produces must identify the run that produced it.
 | Artifact | Required marker |
 | --- | --- |
 | Pull-request comment, first line | `[<platform>][<model>]` |
-| Commit message | The repository's commit convention, carrying the same platform and model |
+| Commit message | Follow the `git-commit-message` policy and its preflight; that policy is the sole authority for commit attribution |
 
 The marker goes on every comment the loop posts — each round's findings, the
 passing comment, and any reply — not only on the first one.
+
+Commit attribution is not defined by this Skill. The `git-commit-message`
+policy (machine configuration plus repository `.git-commit-message.json`) and
+its required preflight decide whether a commit carries an attribution prefix,
+which fields it uses, and whether the message is fixed or only checked. If that
+Skill is unavailable in a repository, follow the repository's own commit
+convention and record the missing authority in the round report. Never invent a
+commit marker, never claim that a `platform` field equals the policy's `Client`
+field, and never override `ai_prefix: false` with this Skill's comment marker.
+PR comments keep `[<platform>][<model>]` independently of the commit decision.
+
+Post comments under the authenticated identity belonging to the running AI
+agent/platform when that account is available and authorized for the target
+repository. Never impersonate the PR author, another human, or an unrelated
+bot; never create or switch credentials without user authorization. If the only
+available authenticated identity is the user's own account, it may post the
+comment but the round report must record that no agent-specific comment account
+was used. The comment author identity never changes the marker format or the
+loop-eligibility check.
 
 Resolve the two values before writing anything:
 
@@ -244,9 +263,34 @@ Resolve the two values before writing anything:
 If the model cannot be determined from the session, ask before the first write.
 A placeholder marker is allowed only when the user accepts it, and the round
 report must say which marker was used. Never write a marker claiming a platform
-or model other than the running one. When a repository defines a stricter commit
-prefix, that convention governs commits while the comment marker keeps the
-`[<platform>][<model>]` shape.
+or model other than the running one. Any stricter commit prefix belongs to the
+`git-commit-message` policy; the comment marker keeps the `[<platform>][<model>]`
+shape independently.
+
+## Regression Evidence And CI Checks
+
+A confirmed finding is not fully fixed until the fix has regression evidence.
+This requirement applies to the first review round that finds a defect, not only
+to a loop that runs several rounds. For each finding fixed in this cycle:
+
+- Add or update a regression test that fails on the pinned head with the defect
+  and passes after the fix, or provide an equivalent executable check when the
+  repository uses no test framework. A documentation-only correction requires a
+  consistency check instead of an artificial runtime test.
+- Make sure the repository's CI runs that test/check on the affected path. If no
+  matching check exists, add the minimal job or step in the same fix and state
+  the check name in the ledger. Do not enable a new remote workflow or change
+  branch protection without authorization.
+- Run the affected test/check locally before pushing. If the regression cannot
+  be added or the CI check cannot be wired (for example the project has no test
+  infrastructure and the user forbids creating one), keep the safe fix only if
+  verified, and report the finding as partially fixed with the concrete reason;
+  do not call it fully fixed or claim CI coverage.
+
+Record the test file/check name, the command and result before and after the
+fix, and the CI check identity in the round ledger and report. Expand the same
+regression to sibling entry points or representations governed by the same
+invariant; a fix that covers only the reported example is incomplete.
 
 ## Preconditions
 
@@ -304,14 +348,17 @@ Fix-loop mode only. In this order:
    made in this cycle, then stop after their verification and push. Do not open
    another review cycle with known unfixable findings. Report every unresolved
    finding, replying on the PR under the marker only when commenting is enabled.
-3. **Verify.** Run checks affected by the fixes. Resolve failed checks before
-   pushing. If verification cannot pass, stop as blocked and report the state;
-   do not claim a fix was delivered.
-4. **Commit and push only when there is a verified change.** Use the repository's
-   commit convention, do not force-push, and confirm the new head landed on the
-   PR. If nothing could be changed, do not manufacture an empty commit or push;
-   stop and report the unresolved findings. If a push is blocked, preserve the
-   local change and report its location and status.
+3. **Verify.** Add or update the regression evidence and CI check described in
+   [Regression Evidence And CI Checks](#regression-evidence-and-ci-checks), then
+   run checks affected by the fixes. Resolve failed checks before pushing. If
+   verification cannot pass, stop as blocked and report the state; do not claim
+   a fix was delivered.
+4. **Commit and push only when there is a verified change.** Resolve commit
+   attribution through the `git-commit-message` policy preflight, do not
+   force-push, and confirm the new head landed on the PR. If nothing could be
+   changed, do not manufacture an empty commit or push; stop and report the
+   unresolved findings. If a push is blocked, preserve the local change and
+   report its location and status.
 5. **Choose the next transition.** If any finding is not-fixed, stop as
    partially fixed or unfixable and report it. Otherwise, if the cycle count
    equals `max_rounds`, stop at the cap and identify the pushed head as not yet
@@ -381,9 +428,11 @@ is enabled; otherwise include it in the conversation report.
 - Do not edit or delete another author's comments. Reply by quoting and adding
   the marker.
 - Do not force-push, rewrite pushed history, or bypass a protection rule.
-- Do not change files unrelated to the findings.
+- Do not change files unrelated to the findings, except the regression test and
+  CI wiring required by [Regression Evidence And CI Checks](#regression-evidence-and-ci-checks).
 - Do not comment unverified claims, and do not let a passing check stand in for
-  a review that was not performed.
+  a review that was not performed. A passing check alone never proves a
+  confirmed finding was fixed without its regression evidence.
 - Do not continue the loop past a stop condition.
 
 ## Where The Review Method Comes From
@@ -411,9 +460,12 @@ say so plainly instead of silently reviewing with no standard.
 
 Close with one message: the pull request and its title, the selected mode and its
 account/scope evidence, `max_rounds`, the independent comment decision and its
-source, completed review count, failed attempts and retries, per-cycle base/head
-pair and method sources, user-specific checks, findings and dispositions, checks
-and pushed fixes, open questions, current PR base/head and check status, and the
-conclusion — passed, single-review findings, partially fixed, unfixable, cap,
-exhausted, or blocked. Identify any pushed fix not yet re-reviewed and include
-the cycle-count summary at the cap. Deliver the result, not the process log.
+source, the comment author identity actually used, the commit-attribution
+authority (`git-commit-message` policy or repository convention), completed
+review count, failed attempts and retries, per-cycle base/head pair and method
+sources, user-specific checks, findings and dispositions, regression tests and
+CI checks added per fixed finding with before/after evidence, checks and pushed
+fixes, open questions, current PR base/head and check status, and the conclusion
+— passed, single-review findings, partially fixed, unfixable, cap, exhausted, or
+blocked. Identify any pushed fix not yet re-reviewed and include the cycle-count
+summary at the cap. Deliver the result, not the process log.

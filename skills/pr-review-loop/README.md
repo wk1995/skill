@@ -24,6 +24,12 @@ and reviews the new pair while cycles remain. The user's requested criteria are
 checked first. Repository review standards and project documentation supply
 other applicable checks. Conflicts and skipped checks are reported.
 
+For every confirmed finding, the first fix round must add or update a regression
+test (or equivalent executable check) that fails before the fix and passes
+after it, and ensure CI runs it. A finding without regression evidence and a
+matching CI check is only partially fixed; static checks cannot replace tests
+for executable behavior. This requirement is not limited to multi-round loops.
+
 ## Policy And Review Modes
 
 Generate project settings beside the project's `pr-review-loop/SKILL.md` and
@@ -93,8 +99,12 @@ positive `max_rounds`, push access, and no request to avoid code changes.
 Unknown or different account, missing project or machine-wide eligibility,
 `max_rounds: 0`, or a read-only request means one review with no edits, commits,
 or pushes. Commenting in either mode depends only on its separate decision.
-Every posted comment starts with `[<platform>][<model>]`; commits follow the
-repository convention and identify the same platform and model.
+Every posted comment starts with `[<platform>][<model>]`. Prefer the
+authenticated account belonging to the running AI agent/platform when posting;
+never impersonate the PR author or another account, and report when only the
+user's account was available. Commit attribution is not decided here: the
+`git-commit-message` policy and its preflight are the sole authority for commit
+prefixes, including when attribution is disabled.
 
 ## Review Cycles And Stopping
 
