@@ -135,7 +135,7 @@ adapter 的目录名必须等于 `id`，ID 必须为小写连字符形式并在�
 
 未来新增 resolver 类型时，通过 adapter schema 版本扩展统一解析器，不通过 Agent ID 分支实现。若某产品只能从配置文件发现路径，应新增受约束的 `config-file` resolver，明确允许读取的文件、字段格式和失败语义。
 
-同一个物理根可能由多个 Builder 声明。扫描器按规范路径与文件系统身份去重，只读一次，但在每个发现副本上保留全部 `agent_ids`。
+同一个物理根可能由多个 Builder 声明。扫描器按规范路径与文件系统身份去重，只读一次，但在每个发现副本上保留全部 `agent_ids`。只被一个 Builder 声明的根是该 Agent 的 native 根，被多个 Builder 声明的根是共享兼容根；安装优先使用 Agent 唯一的 native 根，共享根只作兼容兜底。
 
 ## 6. Registry v2 与旧数据兼容
 

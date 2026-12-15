@@ -1284,6 +1284,114 @@ class ReviewRegressions(unittest.TestCase):
                          [("workbuddy", ["synced"])])
         rel.validate_contract(report)
 
+    def test_agent_root_preferences_distinguish_native_and_shared_roots(self):
+        adapters, issues = rel.load_adapters(ROOT, [], {"HOME": str(self.root / "home")})
+        self.assertFalse(issues)
+        preferences = rel.agent_root_preferences(adapters)
+        home = str(self.root / "home")
+        def paths(agent_id, kind):
+            return {root["path"] for root in preferences[agent_id][kind] if root.get("path")}
+        self.assertEqual(paths("codex", "native"), {f"{home}/.codex/skills"})
+        self.assertEqual(paths("codex", "compatibility"), {f"{home}/.agents/skills"})
+        self.assertEqual(paths("dsh", "native"), {f"{home}/.dsh/skills"})
+        self.assertEqual(paths("dsh", "compatibility"), {f"{home}/.agents/skills"})
+        self.assertEqual(paths("workbuddy", "native"), {f"{home}/.workbuddy/skills"})
+        self.assertEqual(paths("workbuddy", "compatibility"), {f"{home}/.agents/skills"})
+        self.assertEqual(paths("workbuddy-ai", "native"), {f"{home}/.workbuddy-ai/skills"})
+        self.assertEqual(paths("workbuddy-ai", "compatibility"), set())
+
+    def test_repair_initializes_unregistered_install_in_native_root(self):
+        shared = self._write_shared_root_adapters()
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.save()
+        shutil.rmtree(self.target)
+        code, result = self.run_cli("repair-agent-install", "alpha", "--agent", "codex")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "reinstalled")
+        self.assertEqual(Path(result["target_path"]), self.local / "alpha")
+        self.assertIsNone(result["snapshot"])
+        self.assertTrue((self.local / "alpha/SKILL.md").is_file())
+        self.assertFalse((shared / "alpha").exists())
+        locations = sync.load_registry(self.state)["groups"]["alpha"]["locations"]
+        self.assertEqual(locations["local:codex"]["agent_id"], "codex")
+        self.assertEqual(locations["local:codex"]["path"], sync.normalized_absolute(self.local / "alpha"))
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        self.assertEqual(alpha["local_installs"][0]["path"], sync.normalized_absolute(self.local / "alpha"))
+        self.assertEqual(alpha["local_installs"][0]["statuses"], ["synced"])
+        self.assertIn("synced", alpha["statuses"])
+
+    def test_repair_requires_explicit_registration_for_shared_only_agent(self):
+        shared = self._write_shared_root_adapters()
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.save()
+        before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "shared compatibility root"):
+            self.run_cli("repair-agent-install", "alpha", "--agent", "workbuddy")
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+        self.assertFalse((shared / "alpha").exists())
+        code, _ = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy",
+            "--kind", "local", "--agent-id", "workbuddy", "--path", str(shared / "alpha"),
+        )
+        self.assertEqual(code, 0)
+        code, result = self.run_cli("repair-agent-install", "alpha", "--agent", "workbuddy")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(result["target_path"]), shared / "alpha")
+        self.assertTrue((shared / "alpha/SKILL.md").is_file())
+
+    def test_repair_requires_explicit_registration_for_multiple_native_roots(self):
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text())
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".codex/skills"})
+        codex_adapter.write_text(json.dumps(codex_data))
+        (self.root / "home/.codex/skills").mkdir(parents=True)
+        builder.build("codex", [], None, True)
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.save()
+        before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "multiple native install roots"):
+            self.run_cli("repair-agent-install", "alpha", "--agent", "codex")
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+
+    def test_shared_root_install_migrates_to_native_root(self):
+        shared = self._write_shared_root_adapters()
+        workbuddy_adapter = self.project / "platforms/workbuddy/adapter.json"
+        workbuddy_data = json.loads(workbuddy_adapter.read_text())
+        workbuddy_data["local_skill_roots"].append({"type": "home-relative", "path": ".workbuddy/skills"})
+        workbuddy_adapter.write_text(json.dumps(workbuddy_data))
+        builder.build("workbuddy", [], None, True)
+        shared_install = shared / "alpha"
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared_install)
+        native = self.root / "home/.workbuddy/skills/alpha"
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(shared_install),
+            }
+        }
+        self.save()
+        code, moved = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy",
+            "--kind", "local", "--agent-id", "workbuddy", "--path", str(native), "--replace",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(moved["location"]["path"], sync.normalized_absolute(native))
+        self.assertEqual(moved["retired_location_ids"], [])
+        code, repaired = self.run_cli(
+            "repair-agent-install", "alpha", "--agent", "workbuddy", "--prune-retired"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(repaired["target_path"]), native)
+        self.assertTrue((native / "SKILL.md").is_file())
+        self.assertFalse(shared_install.exists())
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        workbuddy_installs = [i for i in alpha["local_installs"] if i["agent_id"] == "workbuddy"]
+        self.assertEqual([i["path"] for i in workbuddy_installs], [sync.normalized_absolute(native)])
+        self.assertEqual(workbuddy_installs[0]["statuses"], ["synced"])
+
     def test_workbuddy_editions_select_distinct_repair_targets(self):
         china = self.root / "home/.workbuddy/skills/alpha"
         intl = self.root / "home/.workbuddy-ai/skills/alpha"

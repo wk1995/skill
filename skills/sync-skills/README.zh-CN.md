@@ -63,6 +63,8 @@ python3 skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-i
   --agent workbuddy
 ```
 
+安装前会先对本机根分类：只被一个 Builder 声明的根是该 Agent 的 native 根；被多个 Builder 共享的根（如 `~/.agents/skills`）是兼容兜底，因为同一物理目录只能承载一种 Agent 构建变体。当 `repair-agent-install` 找不到该 Agent 已登记的本机安装且恰好存在一个已解析的 native 根时，会登记 `local:<agent>` 并安装到 `<native-root>/<skill-name>`。存在多个 native 根或仅有共享根时会失败关闭，要求先用 `link-location` 指定路径。已有的共享根登记继续有效；要迁到 native 根，先用 `link-location --replace` 改登记路径，再运行 `repair-agent-install --prune-retired`。
+
 当某个命名位置阻塞新的登记时，使用 `unlink-location` 从 registry 移除它。该命令只修改 registry 元数据，不会删除或修改位置中的文件：
 
 ```bash

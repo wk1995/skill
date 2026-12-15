@@ -3,7 +3,7 @@ name: sync-skills
 description: Use when linking, converting, synchronizing, inventorying, reporting, repairing Agent installs with source provenance and build freshness checks, versioning, auditing, or rolling back Skill copies across repository, project, machine-wide, or explicit external locations.
 metadata:
   sync_id: "sync-skills"
-  version: "0.6.0"
+  version: "0.7.0"
   urls:
     - type: repository
       value: https://github.com/wk1995/skill.git
@@ -144,6 +144,8 @@ python skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id
   --agent workbuddy
 ```
 
+Local roots are classified before installation: a root declared by one Builder is that Agent's native root, while a root shared by several Builders (such as `~/.agents/skills`) is a compatibility fallback because one physical directory can hold only one Agent build variant. `repair-agent-install` initializes an unregistered install into the Agent's unique resolved native root; multiple native roots or shared-only roots fail closed and require an explicit `link-location` first. Existing shared-root registrations remain valid; migrate one with `link-location --replace` to the native path followed by `repair-agent-install --prune-retired`.
+
 Remove a named registry location without touching its files:
 
 ```bash
@@ -161,7 +163,7 @@ python skills/sync-skills/scripts/skill_sync.py link-location my-skill-id \
 
 `link-location` and `repair-agent-install` report `retired_paths` and `orphaned_installs`; `status` reports the same and is not clean while an orphaned install exists. Without `--prune-retired` nothing is deleted. With it, each orphan is snapshotted under `snapshots/<sync-id>/` and removed only when its `SKILL.md` carries this group's `metadata.sync_id`; a copy for another identity, a symlink, or a path without `SKILL.md` stops the prune. Re-registering a retired path forgets the record instead of deleting the directory. `relationships` also lists orphans and `--strict` treats them as non-clean.
 
-Repair an already registered Agent installation from a trusted manifest-v2 build. Diverged local content is preserved unless replacement is explicitly authorized; authorized replacement is still snapshotted first:
+Repair a registered Agent installation, or initialize an unregistered one into the Agent's unique native root, from a trusted manifest-v2 build. Diverged local content is preserved unless replacement is explicitly authorized; authorized replacement is still snapshotted first:
 
 ```bash
 python scripts/agent_build.py codex --force
@@ -177,6 +179,7 @@ python skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id
 - Preserve each Skill as a directory tree. Copy `SKILL.md`, `agent-builds/`, `scripts/`, `references/`, `assets/`, `extensions.yaml`, `src/`, and `tests/` when present. Platform-specific materialized files belong in build artifacts, not the portable source tree.
 - Discover supported AI Agent Builders from adapter manifests, never from a fixed Agent list or from whichever `dist/` directories happen to exist. Resolve local inventory roots from each adapter, plus explicit overrides.
 - Compare a portable source to its manifest-v2 Agent build, then compare a local installation only to the build for the same Agent. Different Agents may legitimately have different output digests.
+- Classify local roots per Agent: a root declared by one Builder is native; a root shared by several Builders is a compatibility fallback. Prefer the unique resolved native root for new installs, keep existing shared-root registrations valid, and require `link-location` when multiple native roots or only shared roots exist.
 - Treat an Agent installation without `metadata.sync_id` as registered but incomplete only when the registry already identifies the path. Snapshot and reinstall the complete build; do not declare a hand-edited frontmatter field to be a repair.
 - Reject repair or Agent snapshot rollback when the current installation declares a different non-empty sync ID, even when discarding local changes is authorized. All role registration and overwrite commands must check paths against every registered role and location before mutation.
 - Treat missing adapter root information as a blocking error for installation protection; a read-only inventory may continue with diagnostics for other valid adapters.

@@ -208,6 +208,7 @@ Agent 构建不是普通同步 Copy：同一个 Agent Build Copy 仍归属于对
 - 每个有效 adapter 清单至少记录 `id`、`version`、`artifact_version`、`skills_path`，并通过 `local_skill_roots` 或等价的 adapter resolver 声明该 Builder 的本机 Skill 安装目录；目录名必须与 `id` 相同，`id` 在项目内唯一。
 - adapter 中的本机目录声明必须使用用户主目录、环境变量或产品配置解析规则，不得把某台机器的用户名或绝对路径提交到仓库；解析后的绝对路径只写入本机派生报告。
 - 本机 Inventory Roots 默认等于所有受支持 Builder 的 `local_skill_roots` 并集。`--local-root AGENT=PATH` 只用于覆盖无法自动解析的安装位置或补充非标准安装，不取代 adapter 驱动的默认发现。
+- 只被一个 Builder 声明的物理根是该 Agent 的 native 根；被多个 Builder 声明的物理根（如 `~/.agents/skills`）是共享兼容根，只能承载一种 Agent 构建变体。新安装优先使用 Agent 唯一的已解析 native 根，共享根只作兼容兜底；未登记安装时 `repair-agent-install` 自动安装到 `<native-root>/<skill-name>`，存在多个 native 根或仅有共享根时必须先用 `link-location` 显式指定。
 - 关系报告把这些清单派生为项目级 `agent_builders` 列表；例如当前项目会得到 `codex`、`workbuddy`。将来新增 `platforms/claude/adapter.json` 后，下一次生成报告会自动出现 `claude`，不需要修改关系报告代码或注册中心。
 - `.agent-build.json` 只记录“实际上构建了什么”，不能反向声明“项目支持什么”。因此即使 `dist/workbuddy` 不存在，WorkBuddy 仍是已支持但尚未生成产物的 Builder。
 - 关联项目可以在本机外置 registry 中显式登记 `adapter_root`。能读取时展示其 Builder 列表；无法读取或未登记时标记 `unknown`，不影响当前项目报告生成。

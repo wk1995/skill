@@ -63,6 +63,8 @@ python3 skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-i
   --agent workbuddy
 ```
 
+Local roots are classified before installation. A root declared by one Builder is that Agent's native root; a root shared by several Builders, such as `~/.agents/skills`, is a compatibility fallback because one physical directory can hold only one Agent build variant. When `repair-agent-install` finds no registered local install for the Agent and exactly one resolved native root exists, it registers `local:<agent>` and installs to `<native-root>/<skill-name>`. Multiple native roots or shared-only roots fail closed until `link-location` selects a path. Existing shared-root registrations remain valid; migrate one to the native root with `link-location --replace` followed by `repair-agent-install --prune-retired`.
+
 Use `unlink-location` to remove a named location from the registry when it blocks a new registration. This changes registry metadata only; it does not delete or modify the location's files:
 
 ```bash

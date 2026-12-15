@@ -53,6 +53,8 @@ Role registration and overwrite commands check their paths against all registry 
 
 Install equivalence includes file execute bits, checked separately from the unchanged manifest-v2 content digest. A permission mismatch is `agent-install-diverged` and requires authorized snapshot/replacement. Repair and rollback verify staged and installed execute bits; Agent snapshot rollback also checks the current target's non-empty sync ID before modifying it.
 
+Local roots declared by one Builder are native to that Agent; a physical root declared by multiple Builders is a shared compatibility root that can hold only one Agent build variant. Prefer an Agent's unique resolved native root for new installs: `repair-agent-install` initializes an unregistered install there and fails closed when multiple native roots or only shared roots exist, requiring explicit `link-location`. Existing shared-root registrations stay valid; migrate them with `link-location --replace` to the native path followed by `repair-agent-install --prune-retired`.
+
 ## Build Freshness And Test Installs
 
 New manifest-v2 builds add a top-level `source` record (Git URL, commit, branch,

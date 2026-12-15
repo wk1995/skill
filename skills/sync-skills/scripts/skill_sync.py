@@ -25,6 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from skill_relationships import (  # noqa: E402
     RelationshipError,
+    agent_root_preferences,
     digest_tree as relationship_digest_tree,
     execution_modes,
     generate_and_write,
@@ -2079,11 +2080,23 @@ def adapter_roots_for_project(args: argparse.Namespace) -> tuple[list[dict[str, 
     if issues:
         raise SystemExit("cannot safely determine Agent install roots: "
                          + "; ".join(issue["message"] for issue in issues))
+    preferences = agent_root_preferences(adapters)
     roots = []
     for adapter in adapters:
+        agent_id = adapter["id"]
+        compatibility = [
+            root
+            for root in preferences.get(agent_id, {}).get("compatibility", [])
+            if root.get("path")
+        ]
         for root in adapter["local_skill_roots"]:
-            if root.get("path"):
-                roots.append({**root, "agent_id": adapter["id"]})
+            if not root.get("path"):
+                continue
+            shared = any(
+                paths_refer_to_same_location(Path(str(root["path"])), Path(str(candidate["path"])))
+                for candidate in compatibility
+            )
+            roots.append({**root, "agent_id": agent_id, "shared": shared})
     return adapters, roots
 
 
@@ -2201,6 +2214,70 @@ def registered_agent_install(
     if len(matches) > 1 and not all(paths_refer_to_same_location(matches[0][1], match[1]) for match in matches[1:]):
         raise SystemExit(f"multiple registered local installs for Agent {agent_id!r}; select one with link-location first")
     return matches[0]
+
+
+def portable_skill_name(project_root: Path, sync_id: str) -> str | None:
+    skills_root = project_root / "skills"
+    if not skills_root.is_dir():
+        return None
+    matches = [
+        candidate.name
+        for candidate in sorted(skills_root.iterdir())
+        if candidate.is_dir()
+        and (candidate / "SKILL.md").is_file()
+        and read_skill_metadata(candidate).get("sync_id") == sync_id
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def preferred_native_install(
+    agent_id: str,
+    skill_name: str,
+    roots: list[dict[str, Any]],
+) -> tuple[str, Path]:
+    """Choose an Agent's native root for a new install; shared roots are fallback only."""
+    agent_roots = [
+        root
+        for root in roots
+        if root.get("agent_id") == agent_id
+        and root.get("path")
+        and root.get("status") in (None, "resolved")
+    ]
+    native = [Path(str(root["path"])) for root in agent_roots if not root.get("shared")]
+    if len(native) == 1:
+        return f"local:{agent_id}", native[0] / skill_name
+    if len(native) > 1:
+        raise SystemExit(
+            f"multiple native install roots for Agent {agent_id!r}; "
+            "register the install explicitly with link-location first"
+        )
+    if any(root.get("shared") for root in agent_roots):
+        raise SystemExit(
+            f"Agent {agent_id!r} only declares shared compatibility root(s); "
+            "register the install explicitly with link-location first"
+        )
+    raise SystemExit(f"no registered local install for Agent {agent_id!r}")
+
+
+def resolve_agent_install_target(
+    group: dict[str, Any],
+    key: str,
+    agent_id: str,
+    project_root: Path,
+    roots: list[dict[str, Any]],
+) -> tuple[str, Path]:
+    if agent_install_candidates(group, agent_id, roots):
+        return registered_agent_install(group, agent_id, roots)
+    sync_id = group_id(key, group)
+    skill_name = portable_skill_name(project_root, sync_id) or group_name(key, group)
+    location_id, target = preferred_native_install(agent_id, skill_name, roots)
+    recorded = group.get("locations", {}).get(location_id)
+    if recorded is not None:
+        raise SystemExit(
+            f"location ID {location_id!r} is already registered; "
+            "register the install explicitly with link-location first"
+        )
+    return location_id, target
 
 
 def create_agent_install_snapshot(
@@ -2427,7 +2504,10 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
     key, group = get_group(registry, args.group)
     sync_id = group_id(key, group)
     adapters, roots = adapter_roots_for_project(args)
-    location_id, target = registered_agent_install(group, args.agent, roots)
+    project = relationship_project_root(args)
+    location_id, target = resolve_agent_install_target(
+        group, key, args.agent, project, roots
+    )
     validate_agent_target(args.agent, target, adapters, roots)
     validate_location_identity(registry, sync_id, target)
     if path_is_within(target, relationship_project_root(args)) or path_is_within(relationship_project_root(args), target):
@@ -2447,7 +2527,6 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
     build_path = Path(build["path"])
     # Validate freshness and test-install intent before even an already-current
     # branch can persist registry metadata, or a snapshot can be created.
-    project = relationship_project_root(args)
     manifest = json.loads(Path(build["manifest_path"]).read_text(encoding="utf-8"))
     record = next(item for item in manifest["skills"] if item["sync_id"] == sync_id)
     source_path = project / "skills" / record["name"]
@@ -2486,6 +2565,7 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
                 "provenance": provenance,
             }
             group.setdefault("locations", {})[location_id] = location
+            drop_reregistered_retired_installs(group)
             registry["schema_version"] = max(2, int(registry.get("schema_version", 1)))
             save_registry(state_dir, registry)
             return finish_mutation(args, registry, {
@@ -2520,6 +2600,7 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
         "provenance": provenance,
     }
     group.setdefault("locations", {})[location_id] = location
+    drop_reregistered_retired_installs(group)
     if snapshot_id:
         group.setdefault("snapshots", []).append(snapshot_id)
     operation_at = now_iso()

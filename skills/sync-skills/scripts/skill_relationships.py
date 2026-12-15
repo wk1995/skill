@@ -380,6 +380,22 @@ def deduplicate_roots(adapters: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return roots
 
 
+def agent_root_preferences(adapters: list[dict[str, Any]]) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Classify each Agent's local roots as native or shared compatibility roots.
+
+    A physical root declared by one Builder is native to that Agent. A root
+    declared by multiple Builders is shared: it can hold only one Agent build
+    variant, so it is a compatibility fallback rather than a preferred install
+    target.
+    """
+    preferences: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for root in deduplicate_roots(adapters):
+        bucket = "compatibility" if len(root["agent_ids"]) > 1 else "native"
+        for agent_id in root["agent_ids"]:
+            preferences.setdefault(agent_id, {"native": [], "compatibility": []})[bucket].append(root)
+    return preferences
+
+
 def scan_root(
     root: Path,
     *,

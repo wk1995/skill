@@ -6,6 +6,12 @@ version, date, and a change summary.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+- Change-Type: feature
+- Summary: Prefer each Agent's native root for new installs and treat shared roots such as `~/.agents/skills` as compatibility fallbacks: `repair-agent-install` initializes an unregistered install into the Agent's unique resolved native root, while shared-root copies in relationship reports are attributed to the Agent whose registration or trusted build matches before comparison.
+- Compatibility: Existing report schema, status vocabulary, commands, and shared-root registrations remain valid. Multiple native roots or shared-only roots require an explicit `link-location`; a shared-root install can be migrated with `link-location --replace` plus `repair-agent-install --prune-retired`. Sibling Agents sharing a root are no longer reported as `agent-install-diverged`, while unmatched or permission-divergent copies still are.
+
 ## [0.6.0] - 2026-12-15
 
 - Change-Type: feature

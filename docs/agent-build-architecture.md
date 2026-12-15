@@ -126,6 +126,38 @@ Generated output is ignored by Git. Installation commands belong to their adapte
 
 After a successful build, the builder prints the machine-local `skill_sync.py relationships` refresh command. Report generation never invokes a build implicitly.
 
+## Native And Shared Local Roots
+
+A resolved local root declared by exactly one Builder is that Agent's **native**
+root. A physical root declared by multiple Builders, such as `~/.agents/skills`,
+is a **shared compatibility** root: it can hold only one Agent build variant,
+because every client discovers the same `<root>/<name>/SKILL.md` path and has no
+per-Agent conditional loading. Per-Agent adaptations therefore belong in each
+Agent's native root; shared roots are a compatibility fallback only.
+
+`skill_sync.py` classifies roots this way before selecting an install target.
+When `repair-agent-install` runs for an Agent with no registered local install
+and exactly one resolved native root, it registers `local:<agent>` and installs
+to `<native-root>/<skill-name>`. If an Agent has multiple native roots or only
+shared compatibility roots, the command fails closed and requires an explicit
+`link-location`. Existing registrations under a shared root remain valid; to
+migrate one to the native root, retarget the location with `link-location
+--replace` and then run `repair-agent-install --prune-retired`:
+
+```bash
+python3 skills/sync-skills/scripts/skill_sync.py link-location my-skill-id \
+  --location-id local:workbuddy --kind local --agent-id workbuddy \
+  --path ~/.workbuddy/skills/my-skill --replace
+python3 skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id \
+  --agent workbuddy --prune-retired
+```
+
+Relationship reports attribute a shared-root copy before comparing it: a
+registered copy belongs to its registered `agent_id`; an unregistered copy
+belongs to the declaring Agent(s) whose trusted build digest matches its
+content; when no build matches, all declaring Agents keep the copy so real local
+modification is still reported as `agent-install-diverged`.
+
 ### Codex local roots (adapter 1.1.1)
 
 As checked on 2026-09-08, the [official Skills documentation](https://learn.chatgpt.com/docs/build-skills) lists `$HOME/.agents/skills` as the user scope (the former `developers.openai.com/codex/skills` URL redirects there). Adapter 1.1.1 discovers this root and retains `.codex/skills` for legacy local installations. A physical root shared with another adapter retains both Agent IDs. This describes inventory configuration, not a claim that every historical client version loads the same directories.
