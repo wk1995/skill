@@ -261,6 +261,7 @@ Portable Source Copy
 
 - Portable Source Copy 与 Agent Build Copy 通过 build manifest 中记录的 `sync_id`、core 版本、portable source digest、adapter ID、adapter 版本和 artifact 版本核对。
 - Local Installed Copy 只与同一 `agent_id` 的 Agent Build Copy 比较版本和规范化内容 digest。不得把它的原始目录 digest 直接与 Portable Source Copy 比较，因为 Agent overlay、安装布局和 Agent 专属文件会产生合法差异。
+- 共享根（同一物理目录被多个 Builder 声明）中的副本只能承载一种 Agent 构建变体：已登记到 registry 的副本按登记的 `agent_id` 归属；未登记的副本归属到其内容 digest 与可信构建一致的一个或多个 Builder；若没有任何构建匹配，则保留全部声明 Builder，以便报告真实的本机修改分歧。
 - registry 中的本机位置必须记录 `agent_id` 和派生来源，例如 `derived_from: build:codex`；旧 registry 缺少该字段时，可根据已登记角色与受支持 Builder 的安装根目录生成待确认的内存映射，不静默持久化猜测结果。
 - 本机副本缺少 `metadata.sync_id` 时标记 `missing-sync-id`。若 registry 已将该绝对路径登记到一个 Logical Skill，可继续展示为“已登记但身份不完整”，但不得仅凭名称为未登记路径建立新关系。
 - 存在可信且有效的同 Agent 构建产物时，建议修复流程为：快照本机安装副本、重新构建、从该 Agent 构建产物原子安装、验证 `sync_id` / core 版本 / digest、刷新 registry 与关系报告。

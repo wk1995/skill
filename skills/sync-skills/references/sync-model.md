@@ -39,7 +39,7 @@ Use this comparison chain:
 portable source -> manifest-v2 Agent build -> same-Agent local install
 ```
 
-An Agent build manifest records `sync_id`, core version, portable digest, adapter and artifact versions, output digest, and safe output path. Do not compare Codex and WorkBuddy output digests: their overlays intentionally differ.
+An Agent build manifest records `sync_id`, core version, portable digest, adapter and artifact versions, output digest, and safe output path. Do not compare Codex and WorkBuddy output digests: their overlays intentionally differ. A local copy under a shared root is attributed before comparison: a registered copy belongs to its registered `agent_id`; an unregistered copy belongs to the declaring Agent(s) whose trusted build digest matches its content; when no build matches, all declaring Agents are kept so the modification is still reported as `agent-install-diverged`.
 
 If a registered Agent install lacks `metadata.sync_id`, keep it visible as `registered-incomplete` and `missing-sync-id`. A trustworthy repair requires a matching same-Agent manifest-v2 build, a verified snapshot, staged installation, post-install identity/digest verification, registry provenance update, and report refresh. Preserve a divergent local copy unless the user explicitly authorizes replacement. A second repair of the same current build must not create another snapshot or change content.
 

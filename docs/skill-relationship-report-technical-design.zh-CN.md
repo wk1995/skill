@@ -227,7 +227,7 @@ v1 manifest 可用于展示历史 build，但因缺少稳定身份与 portable d
 4. 任意 build core 版本不等于 portable，增加 `agent-build-stale`。
 5. manifest 损坏、身份不一致或路径越界，增加 `agent-build-invalid`；无效 build 不计入 present。
 6. 本机 install 缺少 `sync_id`，在 install 和 Logical Skill 同时增加 `missing-sync-id`；registry 关联只允许继续展示，不能把状态提升为 `synced`。
-7. 本机 install 与同 Agent 可信 build digest 不同，增加 `agent-install-diverged`。
+7. 本机 install 与同 Agent 可信 build digest 不同，增加 `agent-install-diverged`。共享根副本先归属再比较：registry 登记了 `agent_id` 的副本只归属该 Agent；未登记副本归属到 digest 与其内容一致的可信构建所属 Builder；没有任何构建匹配时保留全部声明 Builder。
 8. portable 与显式项目 Copy 再计算 `missing-copy`、`version-diverged`、`content-diverged`、`project-only` 或 `unlinked-local`。
 
 显示主状态时按 PRD 优先级选择：安全/身份错误、构建无效、缺失身份、安装分歧、core/Agent 版本分歧、构建覆盖不全、portable 内容分歧、已同步。JSON 保留全部适用状态；Markdown 主表的“汇总状态”按优先级展示，问题章节保留完整诊断。

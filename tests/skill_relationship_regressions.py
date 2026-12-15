@@ -1168,6 +1168,121 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(result["status"], "reinstalled")
         self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
         self.assertFalse((install / "LOCAL.txt").exists())
+    def _write_shared_root_adapters(self):
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text())
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".agents/skills"})
+        codex_adapter.write_text(json.dumps(codex_data))
+        workbuddy = self.project / "platforms/workbuddy"
+        workbuddy.mkdir(parents=True)
+        (workbuddy / "adapter.json").write_text(json.dumps({
+            "id": "workbuddy", "schema_version": 1, "version": "1.0.0",
+            "artifact_version": "1.0.0", "skills_path": ".", "skill_append": "SKILL.append.md",
+            "local_skill_roots": [{"type": "home-relative", "path": ".agents/skills"}],
+        }))
+        (workbuddy / "SKILL.append.md").write_text("## workbuddy adaptation\n")
+        (workbuddy / "CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
+        builder.build("codex", [], None, True)
+        builder.build("workbuddy", [], None, True)
+        shared = self.root / "home/.agents/skills"
+        shared.mkdir(parents=True, exist_ok=True)
+        return shared
+
+    def test_shared_root_copy_attributed_to_matching_agent_build(self):
+        shared = self._write_shared_root_adapters()
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        self.assertNotEqual(alpha["agent_builds"]["codex"]["output_digest"],
+                            alpha["agent_builds"]["workbuddy"]["output_digest"])
+
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared / "alpha")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("workbuddy", ["synced"])])
+        self.assertNotIn("agent-install-diverged", alpha["statuses"])
+        self.assertFalse([issue for issue in report["issues"] if issue["code"] == "agent-install-diverged"])
+        rel.validate_contract(report)
+
+        shutil.rmtree(shared / "alpha")
+        shutil.copytree(self.project / "dist/codex/skills/alpha", shared / "alpha")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("codex", ["synced"])])
+        self.assertNotIn("agent-install-diverged", alpha["statuses"])
+        rel.validate_contract(report)
+
+    def test_shared_root_identical_builds_keep_every_matching_agent(self):
+        shared = self._write_shared_root_adapters()
+        (self.project / "platforms/workbuddy/SKILL.append.md").write_text("")
+        builder.build("workbuddy", [], None, True)
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        self.assertEqual(alpha["agent_builds"]["codex"]["output_digest"],
+                         alpha["agent_builds"]["workbuddy"]["output_digest"])
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared / "alpha")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("codex", ["synced"]), ("workbuddy", ["synced"])])
+        rel.validate_contract(report)
+
+    def test_shared_root_modified_or_mode_changed_copy_still_diverges(self):
+        shared = self._write_shared_root_adapters()
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared / "alpha")
+        skill_file = shared / "alpha/SKILL.md"
+        original = skill_file.read_text()
+        skill_file.write_text(original + "\nLocal edit.\n")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("codex", ["agent-install-diverged"]), ("workbuddy", ["agent-install-diverged"])])
+        self.assertIn("agent-install-diverged", alpha["statuses"])
+        self.assertTrue([issue for issue in report["issues"]
+                         if issue["code"] == "agent-install-diverged" and issue.get("sync_id") == "alpha"])
+        rel.validate_contract(report)
+
+        skill_file.write_text(original)
+        skill_file.chmod(0o755)
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("workbuddy", ["agent-install-diverged"])])
+        rel.validate_contract(report)
+
+    def test_registered_shared_root_location_keeps_declared_agent(self):
+        shared = self._write_shared_root_adapters()
+        shutil.copytree(self.project / "dist/codex/skills/alpha", shared / "alpha")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(shared / "alpha"),
+            }
+        }
+        self.registry["groups"]["alpha"]["roles"].pop("local", None)
+        self.save()
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("workbuddy", ["agent-install-diverged"])])
+        self.assertIn("agent-install-diverged", alpha["statuses"])
+        rel.validate_contract(report)
+
+        shutil.rmtree(shared / "alpha")
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared / "alpha")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("workbuddy", ["synced"])])
+        rel.validate_contract(report)
 
     def test_workbuddy_editions_select_distinct_repair_targets(self):
         china = self.root / "home/.workbuddy/skills/alpha"

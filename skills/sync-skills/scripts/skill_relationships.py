@@ -591,6 +591,50 @@ def agent_for_path(path: Path, roots: list[dict[str, Any]]) -> list[str]:
     return sorted(agents)
 
 
+def registered_local_agents_for_path(path: Path, locations: list[dict[str, Any]]) -> set[str]:
+    agents: set[str] = set()
+    for location in locations:
+        if location.get("kind") != "local":
+            continue
+        agent_id = location.get("agent_id")
+        if isinstance(agent_id, str) and agent_id and same_location(Path(location["path"]), path):
+            agents.add(agent_id)
+    return agents
+
+
+def attribute_shared_local_agents(
+    copy: dict[str, Any],
+    sync_id: str,
+    builds: dict[str, dict[str, dict[str, Any]]],
+    registered_locations: list[dict[str, Any]],
+) -> list[str]:
+    """Attribute a copy under a multi-Agent root to the Agent install it represents.
+
+    One physical directory under a shared root can hold only one Agent build
+    variant, while each Agent's trusted build differs by design. An explicit
+    registry registration names the owning Agent; an unregistered copy belongs
+    to the declaring Agent(s) whose trusted build has the same content digest.
+    When no build matches, every declaring Agent is kept so a real local
+    modification is still reported as divergence.
+    """
+    agents = list(copy["agent_ids"])
+    if len(agents) <= 1:
+        return agents
+    registered = registered_local_agents_for_path(Path(copy["path"]), registered_locations)
+    owned = sorted(set(agents) & registered)
+    if owned:
+        return owned
+    skill_builds = builds.get(sync_id, {})
+    matched = sorted(
+        agent_id
+        for agent_id in agents
+        if (cell := skill_builds.get(agent_id))
+        and cell.get("present")
+        and cell.get("output_digest") == copy["digest"]
+    )
+    return matched or agents
+
+
 def add_issue(issues: list[dict[str, Any]], severity: str, code: str, message: str, **identity: Any) -> None:
     issue = {"severity": severity, "code": code, "message": message}
     issue.update({key: value for key, value in identity.items() if value is not None})
@@ -870,6 +914,11 @@ def build_report(
             local_copies.append(copy)
 
     assigned_local_paths: set[str] = set()
+    registered_local_locations = [
+        location
+        for locations in registry_locations.values()
+        for location in locations
+    ]
     unlinked: list[dict[str, Any]] = []
     for copy in local_copies:
         real_path = str(Path(copy["path"]).resolve())
@@ -892,7 +941,9 @@ def build_report(
             copy["digest"] = digest_tree(Path(copy["path"]), sync_id=sync_id)
         if sync_id in logical and not conflict_ids:
             entry = logical[sync_id]
-            for agent_id in copy["agent_ids"]:
+            for agent_id in attribute_shared_local_agents(
+                copy, sync_id, builds, registered_local_locations
+            ):
                 entry["local"].append({**copy, "agent_id": agent_id})
             assigned_local_paths.add(copy["path"])
         else:
