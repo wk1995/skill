@@ -1105,26 +1105,31 @@ class ReviewRegressions(unittest.TestCase):
         )
         self.assertNotIn(str(xdg_root), default_by_path)
 
-        for bad in (
+        bad_resolvers = (
             {"type": "env", "name": "XDG_CONFIG_HOME", "path": "../escape"},
             {"type": "env", "name": "XDG_CONFIG_HOME", "path": "/absolute"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "path": "opencode\\skills"},
             {"type": "env", "name": "XDG_CONFIG_HOME", "default_home": "../escape"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "default_home": None},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "default_home": ".config\\opencode\\skills"},
             {"type": "env", "name": "XDG_CONFIG_HOME", "required": True,
              "default_home": ".config/opencode/skills"},
-        ):
-            with self.subTest(resolver=bad), self.assertRaises(rel.RelationshipError):
-                rel.validate_resolver(bad, "root", {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)})
-
+            {"type": "env", "name": "XDG_CONFIG_HOME", "required": True, "default_home": None},
+            {"type": "home-relative", "path": ".opencode\\skills"},
+        )
         bad_platform = self.project / "platforms/opencode-invalid"
         bad_platform.mkdir()
-        (bad_platform / "adapter.json").write_text(json.dumps({
-            "schema_version": 1, "id": "opencode-invalid", "version": "1.0.0",
-            "artifact_version": "0.1.0", "skills_path": ".",
-            "local_skill_roots": [{"type": "env", "name": "XDG_CONFIG_HOME", "path": "../escape"}],
-        }))
         (bad_platform / "CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
-        with self.assertRaisesRegex(builder.BuildError, "must not contain"):
-            builder.read_adapter("opencode-invalid")
+        for bad in bad_resolvers:
+            with self.subTest(resolver=bad), self.assertRaises(rel.RelationshipError):
+                rel.validate_resolver(bad, "root", {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)})
+            (bad_platform / "adapter.json").write_text(json.dumps({
+                "schema_version": 1, "id": "opencode-invalid", "version": "1.0.0",
+                "artifact_version": "0.1.0", "skills_path": ".",
+                "local_skill_roots": [bad],
+            }))
+            with self.subTest(resolver=bad), self.assertRaises(builder.BuildError):
+                builder.read_adapter("opencode-invalid")
         shutil.rmtree(bad_platform)
 
         platform = self.project / "platforms/opencode"

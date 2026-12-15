@@ -202,6 +202,8 @@ def validate_resolver(resolver: Any, label: str, environment: dict[str, str]) ->
         raw_path = resolver.get("path")
         if not isinstance(raw_path, str) or not raw_path:
             raise RelationshipError(f"{label}.path must be a non-empty string")
+        if "\\" in raw_path:
+            raise RelationshipError(f"{label}.path must use '/' path separators")
         relative = PurePosixPath(raw_path)
         if relative.is_absolute() or ".." in relative.parts or raw_path == ".":
             raise RelationshipError(f"{label}.path must be a safe home-relative path")
@@ -224,14 +226,19 @@ def validate_resolver(resolver: Any, label: str, environment: dict[str, str]) ->
             raw_relative = resolver.get("path")
             if not isinstance(raw_relative, str) or not raw_relative:
                 raise RelationshipError(f"{label}.path must be a non-empty string")
+            if "\\" in raw_relative:
+                raise RelationshipError(f"{label}.path must use '/' path separators")
             candidate = PurePosixPath(raw_relative)
             if candidate.is_absolute() or ".." in candidate.parts or raw_relative == ".":
                 raise RelationshipError(f"{label}.path must be a safe relative path")
             relative = candidate
-        default_home = resolver.get("default_home")
-        if default_home is not None:
+        default_home = None
+        if "default_home" in resolver:
+            default_home = resolver.get("default_home")
             if not isinstance(default_home, str) or not default_home:
                 raise RelationshipError(f"{label}.default_home must be a non-empty string")
+            if "\\" in default_home:
+                raise RelationshipError(f"{label}.default_home must use '/' path separators")
             candidate = PurePosixPath(default_home)
             if candidate.is_absolute() or ".." in candidate.parts or default_home == ".":
                 raise RelationshipError(f"{label}.default_home must be a safe home-relative path")

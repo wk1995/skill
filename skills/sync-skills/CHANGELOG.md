@@ -6,6 +6,12 @@ version, date, and a change summary.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+- Change-Type: feature
+- Summary: Support optional safe relative `path` and `default_home` fallback fields in optional `env` adapter root resolvers, reject malformed `path`/`default_home` values consistently with the builder, and add OpenCode local-role sync guidance.
+- Compatibility: Existing adapter manifests, sync workflows, and reports remain valid; the new resolver fields are optional and existing adapters do not declare them. A `default_home` fallback requires an absolute `HOME`, and malformed resolver fields fail closed before any state mutation.
+
 ## [0.5.0] - 2026-12-14
 
 - Change-Type: feature
