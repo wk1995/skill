@@ -19,7 +19,9 @@
 配置 Linux x86_64/ARM64 的 RPM 和 tar 产物，将校验和一起存入 GitHub Actions Artifacts。
 ```
 
-该 Skill 会检查构建系统和 CI，确定精确输入输出，把签名材料保存在受保护 Secret 中，校验产物，并记录源码 SHA、清单、校验和、上传目标与保留策略。详细构建契约见 [SKILL.md](SKILL.md)。
+只验证构建环境，不打包也不上传。配置由 build 一次性上传、source 消费回执的交接方式。
+
+该 Skill 会检查构建系统和 CI，确定精确输入输出，把签名材料保存在受保护 Secret 中，校验产物，并记录源码 SHA、build-input digest、清单、校验和、唯一上传方、目的地回执与保留策略。配置、环境验证、构建与上传/发布是分离阶段；未执行的阶段标记为 `unverified`，不得继承早先结论。详细构建契约见 [SKILL.md](SKILL.md)，锁定等级与环境验证见[参考文档](references/build-environment-and-identity.md)。
 
 Windows/Linux 打包请尽可能提供技术栈和构建命令、目标系统或发行版版本、架构、安装包或免安装格式、应用信息和资源、运行时是否内置、安装范围、升级卸载预期及签名要求。优先沿用仓库现有配置，影响交付的缺失选项会在打包前确认。Windows 支持 EXE 安装包、MSI、MSIX 和免安装包；Linux 支持 DEB、RPM、AppImage 和 tar 归档。单个应用 EXE 不一定是安装程序。
 

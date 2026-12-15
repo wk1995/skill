@@ -3,7 +3,7 @@ name: build-pipeline-engineering
 description: Configure, validate, run, and troubleshoot reproducible distributable builds from an exact source ref for Android, Windows, Linux, and plugins, including installer/package selection, CI, signing, runtime dependencies, verification, manifests, checksums, and uploads. For variant-based builds default to release; for CI output default to GitHub Actions Artifacts. Do not use for requirement branches, PR integration, source version changes, or tag creation.
 metadata:
   sync_id: "build-pipeline-engineering"
-  version: "2.1.0"
+  version: "2.2.0"
   urls:
     - type: repository
       value: https://github.com/wk1995/skill.git
@@ -49,6 +49,7 @@ If the required source ref, version commit, branch promotion, or tag does not ex
 2. Inspect build files, wrapper/toolchain versions, CI workflows, output paths, and existing secret references.
 3. Read only the applicable reference:
    - [references/build-pipeline-model.md](references/build-pipeline-model.md) for a new or cross-target pipeline.
+   - [references/build-environment-and-identity.md](references/build-environment-and-identity.md) for build identity, lock maintenance, evidence states, and environment-only validation.
    - [references/windows-app-build.md](references/windows-app-build.md) for Windows EXE/MSI/MSIX installers, portable bundles, Authenticode signing, and installation tests.
    - [references/linux-app-build.md](references/linux-app-build.md) for Linux DEB/RPM/AppImage/archives, distribution and ABI compatibility, package signing, and installation tests.
    - [references/android-app-build.md](references/android-app-build.md) for APK/AAB and Android signing.
@@ -56,19 +57,19 @@ If the required source ref, version commit, branch promotion, or tag does not ex
    - [references/gradle-plugin-build.md](references/gradle-plugin-build.md) for Gradle plugin outputs.
    - [references/enter-flowtime-build.md](references/enter-flowtime-build.md) for the Enter Flowtime packaging conventions.
    - [references/paired-android-submodule-build.md](references/paired-android-submodule-build.md) for parent/child builds with pinned native outputs.
-4. Establish the build contract before changing CI or running the selected build.
+4. Establish the build contract, upload ownership, and evidence states before changing CI or running the selected build.
 
 ## Artifact Build Contract
 
 - **Source:** immutable commit/tag and checkout verification.
-- **Toolchain:** runner OS, Java/Gradle/AGP or other versions, caches, and dependency locks.
+- **Toolchain:** runner OS, Java/Gradle/AGP or other versions, download digests, caches, and dependency locks; verify the versions actually executed.
 - **Platform:** target OS/distribution baseline, architecture, package format, host-versus-target constraints, bundled versus external runtimes, and the installation/upgrade test environment.
 - **Build inputs:** module, requested variant (default `release` where variants apply), tasks, and permitted non-source parameters.
 - **Signing:** secret names, protected environment, keystore/certificate identity, and verification command. Never print or commit secrets.
 - **Outputs:** exact paths and required companion files such as mapping, POM, metadata, or symbols.
-- **Identity:** version read from source and any build/run number; verify rather than edit source.
-- **Integrity:** signature checks, checksums, manifest, and source SHA embedded in build evidence.
-- **Destination:** GitHub Actions Artifacts by default for CI, including artifact name and retention; use another destination only when explicitly requested or already configured.
+- **Identity:** version read from source and any build/run number, plus a stable `build_input_digest` covering source SHA, target, non-source parameters, toolchain/dependency locks, external inputs, and signing configuration. Same SHA with different inputs is a different build; verify rather than edit source.
+- **Integrity:** signature checks, checksums, manifest, input identity and final output digests, and source SHA embedded in build evidence. Do not claim byte reproducibility without an actual rebuild digest comparison.
+- **Destination:** GitHub Actions Artifacts by default for CI, including artifact name and retention; use another destination only when explicitly requested or already configured. Declare one upload owner and use the shared [handoff schema](references/build-handoff.schema.json) so the same artifact is never uploaded twice.
 - **Failure policy:** which missing or invalid output stops the job and which optional telemetry may warn.
 
 For Windows/Linux packages, capture application ID/name, publisher/maintainer, existing version, icons, licenses, assets, install scope, privileges, shortcuts/desktop integration, services/autostart, and upgrade/uninstall/data-retention behavior as applicable. Preserve configured choices; do not add privileged integration or change package identity merely to make a build succeed.
@@ -80,29 +81,41 @@ Prefer repository-owned workflows and scripts. For a new GitHub Actions pipeline
 1. Check out the requested ref and record `git rev-parse HEAD`.
 2. Install the pinned toolchain and restore safe caches.
 3. Load signing material only from protected Actions secrets or environments.
-4. Build once, verify the outputs and signatures, and generate a manifest plus checksums.
-5. Upload the verified files with `actions/upload-artifact`, using a traceable name and explicit retention.
+4. Build once, verify the outputs and signatures, and generate a manifest plus checksums that includes the build-input digest.
+5. Upload the verified files with `actions/upload-artifact` (or the declared publish implementation), using a traceable name and explicit retention. Verify retrieved bytes or equivalent integrity evidence and record the receipt before any downstream source tag.
 
-For an OS/architecture/package matrix, resolve one source commit for all jobs, pin each toolchain, isolate caches and staging outputs by target, and use unique artifact names containing OS, architecture, format, variant, and source/run identity. Prefer a native target runner unless the chosen toolchain explicitly supports cross-building; packaging success alone does not verify target runtime compatibility. Preserve Linux executable modes and symlinks in a tar archive or native package before artifact upload, and verify the extracted/downloaded result.
+For an OS/architecture/package matrix, resolve one source commit for all jobs, pin each toolchain with version and download digest, isolate caches and staging outputs by target, and use unique artifact names containing OS, architecture, format, variant, and source/run identity. Prefer a native target runner unless the chosen toolchain explicitly supports cross-building; packaging success alone does not verify target runtime compatibility. Preserve Linux executable modes and symlinks in a tar archive or native package before artifact upload, and verify the extracted/downloaded result. A restored cache still requires digest verification.
 
 Do not add branch creation, PR management, version commits, merging, or tag creation to an artifact workflow. A tag-triggered workflow may consume a tag but must never create, move, or delete it.
 
 ## Execute or Troubleshoot a Build
 
 1. Resolve the requested ref to an exact commit and ensure the worktree or CI checkout matches it.
-2. Run the repository's existing build entry point; do not invent a parallel build path without explaining why.
-3. Verify every required artifact exists, has the expected version/variant/architecture, and is signed when required. For installers and Linux packages, inspect payload metadata and exercise the applicable install, launch, upgrade, and uninstall contract in a disposable target environment. Record unavailable checks explicitly; do not call a package installation-verified without target execution.
-4. Generate or validate the build manifest and checksums.
-5. Upload exactly those verified files. Do not rebuild separately for another destination.
-6. Report source ref, commands, artifacts, signatures, checksums, destination, retention, and any skipped or failed checks.
+2. Select the stage boundary: inspect/configure, validate-environment, build, or upload/publish. Configuration alone never authorizes remote build, installation, or upload. An environment-only validation checks downloads, digests, tool versions, and imports without packaging or publishing.
+3. Run the repository's existing build entry point; do not invent a parallel build path without explaining why.
+4. Verify every required artifact exists, has the expected version/variant/architecture, and is signed when required. For installers and Linux packages, inspect payload metadata and exercise the applicable install, launch, upgrade, and uninstall contract in a disposable target environment. Record unavailable checks explicitly; do not call a package installation-verified without target execution.
+5. Generate or validate the build manifest and checksums, including build-input identity.
+6. Upload exactly those verified files once under the declared upload owner. Do not rebuild separately for another destination; retries consume the original bytes and receipt after reconciling uncertain uploads.
+7. Report source ref, commands, artifacts, signatures, checksums, build-input digest, destination/retrieved-byte receipt, retention, and any stage recorded as unverified, skipped, or failed. A stage that did not run never inherits an earlier success.
 
 For Android app retries, preserve the source ref. If a higher `versionCode` requires a source change, stop and return that work to the source lifecycle instead of editing it here.
+
+## Handoff, Identity, And Evidence
+
+Use [the build environment and identity reference](references/build-environment-and-identity.md) for the full rules. In short:
+
+- One upload owner per artifact (`build` with a receipt, or `publish` uploading build's verified files). The shared [handoff schema](references/build-handoff.schema.json) is versioned and consumed by `source-version-train`; retries never rebuild or resend a successful destination.
+- Build identity is the source SHA plus target, variant, output-affecting parameters, toolchain/dependency locks, external inputs, and signing configuration. Identical inputs reuse verified bytes; differing inputs cannot reuse a success.
+- Lock maintenance is a closed loop: pin immutable Actions/tool versions and digests, account for indirect floating sources actually used, verify lock/workflow/tool/manifest agreement, re-verify restored caches, and fail on missing or invalid locks instead of silently using latest.
+- Report traceable, input-locked, or byte-reproducible as distinct evidence levels. Hosted runner labels are not fixed VM images; long-term replay infrastructure changes stay within user authorization.
+- `validate-environment` is an optional read-only stage for dependency/tool verification without packaging or publishing. Record `configured`, `static-checked`, `environment-ready`, `built`, and `install-verified` separately; unexecuted stages are `unverified`.
+- Platform tests check host/tool capability first (for example GNU-only `rm --one-file-system` on macOS is a tooling gap), and fault-injection examples use temporary directories and simulated destinations.
 
 ## Remote-Write Safety
 
 Configuring a workflow in the requested repository is an implementation change. Dispatching remote CI, uploading to a registry/store, or replacing retention settings is a separate remote action: state the exact run and destination before doing it and require that it is within the user's request.
 
-Follow `git-account-safety` for repository and GitHub operations. Never expose signing material, overwrite an immutable published version, silently change the source ref, or claim success without verifying uploaded artifact evidence.
+Follow `git-account-safety` for repository and GitHub operations. Never expose signing material, overwrite an immutable published version, silently change the source ref, enable signing or add a destination without authorization, or claim success without verifying uploaded artifact evidence. Do not modify application versions, branches, PRs, tags, or protection rules to make a build succeed.
 
 ## Output Shape
 

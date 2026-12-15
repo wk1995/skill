@@ -15,11 +15,13 @@ Audit this AAR pipeline's signing, checksums, and retention.
 Troubleshoot why the Gradle plugin artifact is missing from the workflow run.
 Package this commit as a Windows x64 MSI with silent installation and upgrade checks.
 Build a Windows EXE installer and a portable ZIP; label this internal test build unsigned.
+Validate the build environment only, without packaging or uploading.
+Configure the pipeline so build uploads once and source consumes the receipt.
 Package this tag for Ubuntu 22.04 amd64 as DEB and AppImage, and verify runtime dependencies.
 Configure Linux x86_64/ARM64 RPM and tar outputs with checksums in GitHub Actions Artifacts.
 ```
 
-The Skill inspects the build system and CI, defines exact inputs and outputs, keeps signing material in protected secrets, verifies artifacts, and records source SHA, manifests, checksums, destination, and retention. See [SKILL.md](SKILL.md) for the detailed build contract.
+The Skill inspects the build system and CI, defines exact inputs and outputs, keeps signing material in protected secrets, verifies artifacts, and records source SHA, build-input digest, manifests, checksums, one upload owner, destination receipt, and retention. Configure, validate-environment, build, and upload/publish stay separate stages; an unexecuted stage is `unverified` and never inherits an earlier success. See [SKILL.md](SKILL.md) for the detailed build contract and [the identity/locking guide](references/build-environment-and-identity.md) for lock levels and environment-only validation.
 
 For Windows/Linux, provide the stack/build command if known, target OS or distribution versions, architecture, installer versus portable format, application metadata/assets, runtime bundling, install scope, upgrade/uninstall expectations, and signing requirements. Existing repository configuration supplies defaults; missing choices that affect delivery are clarified before packaging. Windows outputs include EXE installers, MSI, MSIX, and portable bundles; Linux outputs include DEB, RPM, AppImage, and tar archives. An application EXE alone is not necessarily an installer.
 

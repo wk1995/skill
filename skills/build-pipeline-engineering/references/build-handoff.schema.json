@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wk1995/skill/schemas/build-handoff.schema.json",
+  "title": "Build handoff receipt v1",
+  "description": "Versioned contract shared by build-pipeline-engineering and source-version-train. One upload owner sends each artifact once; the receipt proves the uploaded bytes and build identity before a source tag is created.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "repository",
+    "source_sha",
+    "application_version",
+    "targets",
+    "build_input_digest",
+    "artifacts",
+    "upload",
+    "destination_receipt",
+    "verification"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Receipt schema version. Consumers reject unknown major versions."
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "source_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "application_version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["os", "architecture", "format"],
+        "properties": {
+          "os": {"type": "string"},
+          "architecture": {"type": "string"},
+          "format": {"type": "string"},
+          "variant": {"type": "string"}
+        }
+      }
+    },
+    "build_inputs": {
+      "type": "object",
+      "description": "Declared inputs that affect delivered bytes.",
+      "properties": {
+        "non_source_parameters": {"type": "object"},
+        "toolchain_lock_digest": {"type": "string"},
+        "dependency_lock_digest": {"type": "string"},
+        "external_input_digests": {"type": "array", "items": {"type": "string"}},
+        "signing_config_digest": {"type": "string"}
+      }
+    },
+    "build_input_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Stable digest over source SHA, targets, non-source parameters, toolchain/dependency locks, external inputs, and signing configuration."
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "size", "sha256", "signature_status", "verification"],
+        "properties": {
+          "name": {"type": "string"},
+          "path": {"type": "string"},
+          "size": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "signature_status": {"enum": ["signed", "unsigned-declared", "not-required", "failed"]},
+          "verification": {"enum": ["passed", "failed", "unverified"]}
+        }
+      }
+    },
+    "upload": {
+      "type": "object",
+      "required": ["owner", "destination"],
+      "properties": {
+        "owner": {
+          "enum": ["build", "publish"],
+          "description": "The single implementation that uploads the artifact; the other side never uploads it again."
+        },
+        "destination": {"type": "string"},
+        "run_id": {"type": "string"},
+        "artifact_id": {"type": "string"},
+        "retention_until": {"type": "string"}
+      }
+    },
+    "destination_receipt": {
+      "type": "object",
+      "required": ["destination", "verified", "retrieved_sha256"],
+      "properties": {
+        "destination": {"type": "string"},
+        "verified": {"type": "boolean"},
+        "retrieved_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "verified_at": {"type": "string"},
+        "uncertain": {"type": "boolean"}
+      }
+    },
+    "verification": {
+      "type": "object",
+      "required": ["gates"],
+      "properties": {
+        "gates": {"type": "array", "items": {"type": "string"}},
+        "source_ref_verified": {"type": "boolean"},
+        "installed": {"enum": ["verified", "unverified", "not-applicable", "failed"]},
+        "notes": {"type": "string"}
+      }
+    },
+    "failure_reason": {"type": "string"}
+  },
+  "allOf": [
+    {
+      "description": "A successful handoff must prove destination bytes match every verified artifact.",
+      "if": {"properties": {"destination_receipt": {"properties": {"verified": {"const": true}}}}},
+      "then": {
+        "properties": {
+          "destination_receipt": {"properties": {"uncertain": {"const": false}}}
+        }
+      }
+    }
+  ]
+}
