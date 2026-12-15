@@ -1066,9 +1066,11 @@ class ReviewRegressions(unittest.TestCase):
         self.assertTrue(all(not name.startswith("env:WORKBUDDY_CONFIG_DIR") for name in env_names))
         dsh_env_names = {root["resolver"] for root in dsh["local_skill_roots"]}
         self.assertTrue(all(not name.startswith("env:DSH_") for name in dsh_env_names))
-        opencode_env_names = {root["resolver"] for root in opencode["local_skill_roots"]}
-        self.assertTrue(all(not name.startswith("env:") for name in opencode_env_names),
-                        "XDG_CONFIG_HOME must not be attached as an inventory root")
+        opencode_resolvers = {root.get("path"): root["resolver"] for root in opencode["local_skill_roots"]}
+        self.assertEqual(
+            opencode_resolvers[str(self.root / "home/.config/opencode/skills")],
+            "home-relative:.config/opencode/skills",
+        )
         # A root claimed by two Builders is attributed to both, independent of adapter config.
         shared = str(self.root / "home/.shared/skills")
         adapters_shared, _ = rel.load_adapters(
@@ -1079,6 +1081,88 @@ class ReviewRegressions(unittest.TestCase):
         self.assertGreaterEqual(len(shared_roots), 1)
         self.assertIn(shared, {root.get("path") for root in shared_roots})
         self.assertTrue(all(root["agent_ids"] == ["codex", "workbuddy"] for root in shared_roots))
+
+    def test_opencode_xdg_root_fallback_and_repair(self):
+        home = self.root / "home"
+        xdg = self.root / "xdg"
+        adapters, issues = rel.load_adapters(
+            ROOT, [], {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}
+        )
+        self.assertEqual(issues, [])
+        opencode = next(adapter for adapter in adapters if adapter["id"] == "opencode")
+        by_path = {root.get("path"): root for root in opencode["local_skill_roots"]}
+        xdg_root = xdg / "opencode/skills"
+        self.assertEqual(by_path[str(xdg_root)]["resolver"], "env:XDG_CONFIG_HOME/opencode/skills")
+        self.assertEqual(by_path[str(xdg_root)]["status"], "missing-root")
+        self.assertNotIn(str(home / ".config/opencode/skills"), by_path)
+
+        adapters_default, _ = rel.load_adapters(ROOT, [], {"HOME": str(home)})
+        opencode_default = next(adapter for adapter in adapters_default if adapter["id"] == "opencode")
+        default_by_path = {root.get("path"): root for root in opencode_default["local_skill_roots"]}
+        self.assertEqual(
+            default_by_path[str(home / ".config/opencode/skills")]["resolver"],
+            "home-relative:.config/opencode/skills",
+        )
+        self.assertNotIn(str(xdg_root), default_by_path)
+
+        for bad in (
+            {"type": "env", "name": "XDG_CONFIG_HOME", "path": "../escape"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "path": "/absolute"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "default_home": "../escape"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "required": True,
+             "default_home": ".config/opencode/skills"},
+        ):
+            with self.subTest(resolver=bad), self.assertRaises(rel.RelationshipError):
+                rel.validate_resolver(bad, "root", {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)})
+
+        bad_platform = self.project / "platforms/opencode-invalid"
+        bad_platform.mkdir()
+        (bad_platform / "adapter.json").write_text(json.dumps({
+            "schema_version": 1, "id": "opencode-invalid", "version": "1.0.0",
+            "artifact_version": "0.1.0", "skills_path": ".",
+            "local_skill_roots": [{"type": "env", "name": "XDG_CONFIG_HOME", "path": "../escape"}],
+        }))
+        (bad_platform / "CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
+        with self.assertRaisesRegex(builder.BuildError, "must not contain"):
+            builder.read_adapter("opencode-invalid")
+        shutil.rmtree(bad_platform)
+
+        platform = self.project / "platforms/opencode"
+        platform.mkdir()
+        (platform / "adapter.json").write_text(json.dumps({
+            "schema_version": 1, "id": "opencode", "version": "1.0.0",
+            "artifact_version": "0.1.0", "skills_path": ".",
+            "skill_append": "SKILL.append.md",
+            "local_skill_roots": [{
+                "type": "env", "name": "XDG_CONFIG_HOME",
+                "path": "opencode/skills", "default_home": ".config/opencode/skills",
+            }],
+        }))
+        (platform / "CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
+        shutil.copy2(ROOT / "platforms/opencode/SKILL.append.md", platform / "SKILL.append.md")
+        builder.build("opencode", [], None, False)
+        built = self.project / "dist/opencode/alpha"
+        built_text = (built / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("## OpenCode Build Adaptation", built_text)
+        self.assertIn("@alpha", built_text)
+        install = xdg_root / "alpha"
+        install.parent.mkdir(parents=True)
+        shutil.copytree(built, install)
+        (install / "LOCAL.txt").write_text("preserve")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:opencode": {
+                "kind": "local", "agent_id": "opencode", "path": str(install),
+            }
+        }
+        self.save()
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}):
+            code, result = self.run_cli(
+                "repair-agent-install", "alpha", "--agent", "opencode", "--discard-local-changes"
+            )
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "reinstalled")
+        self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
+        self.assertFalse((install / "LOCAL.txt").exists())
 
     def test_workbuddy_editions_select_distinct_repair_targets(self):
         china = self.root / "home/.workbuddy/skills/alpha"

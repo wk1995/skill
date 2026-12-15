@@ -1,3 +1,3 @@
 ## OpenCode Sync Adaptation
 
-For an OpenCode `local` role, resolve the Skill directory from an installed OpenCode global Skill root (`~/.config/opencode/skills`, `~/.claude/skills`, or `~/.agents/skills`). Synchronize the materialized OpenCode build, and do not copy Codex-only metadata or another Agent's artifact.
+For an OpenCode `local` role, resolve the Skill directory from an installed OpenCode global Skill root, preferring the native `~/.config/opencode/skills` (or `$XDG_CONFIG_HOME/opencode/skills`) over the compatibility roots `~/.claude/skills` and `~/.agents/skills`. Synchronize the materialized OpenCode build, and do not copy Codex-only metadata or another Agent's artifact. Prefer the native root; use shared `~/.agents/skills` only when intentionally sharing one install with Codex, DeepSeek Harness, and WorkBuddy, because that physical path is attributed to all of them.

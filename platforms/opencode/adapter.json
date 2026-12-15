@@ -7,8 +7,10 @@
   "skill_append": "SKILL.append.md",
   "local_skill_roots": [
     {
-      "type": "home-relative",
-      "path": ".config/opencode/skills"
+      "type": "env",
+      "name": "XDG_CONFIG_HOME",
+      "path": "opencode/skills",
+      "default_home": ".config/opencode/skills"
     },
     {
       "type": "home-relative",

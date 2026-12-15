@@ -66,6 +66,7 @@ for skill_dir in "$ROOT"/skills/*; do
   grep -Fq "\$$skill" "$codex_output/skills/$skill/SKILL.md" || fail "Codex invocation was not rendered for $skill"
   grep -Fq '## DeepSeek Harness Build Adaptation' "$dsh_output/$skill/SKILL.md" || fail "DeepSeek Harness adaptation missing for $skill"
   grep -Fq '## OpenCode Build Adaptation' "$opencode_output/$skill/SKILL.md" || fail "OpenCode adaptation missing for $skill"
+  grep -Fq "@$skill" "$opencode_output/$skill/SKILL.md" || fail "OpenCode explicit invocation missing for $skill"
   grep -Fq '## WorkBuddy Build Adaptation' "$workbuddy_output/$skill/SKILL.md" || fail "WorkBuddy adaptation missing for $skill"
   grep -Fq '## WorkBuddy AI Build Adaptation' "$workbuddy_ai_output/$skill/SKILL.md" || fail "WorkBuddy AI adaptation missing for $skill"
   [[ ! -e "$dsh_output/$skill/agents/openai.yaml" ]] || fail "DeepSeek Harness artifact contains Codex UI metadata for $skill"
