@@ -1,29 +1,55 @@
 # Copy to .release/code-release-train.yml and replace every placeholder before enabling writes.
 repository:
   default_branch: TODO # Resolve from repository metadata; never assume main or master.
+  # Optional for cross-workflow handoff. A workflow's GITHUB_TOKEN may perform
+  # branches, PRs, merges, and tags inside the same run, but its push/PR/tag
+  # events do not start another ordinary workflow. Use an explicit
+  # workflow_dispatch for the next stage, or configure this App for automatic
+  # chaining. Minimum App permissions: Contents, Pull requests, Actions write;
+  # Checks, Administration read. Store secrets outside the repository when
+  # possible; identity must come from steps.app.outputs.app-slug, never a
+  # hand-written name, and never grant protection-rule bypass.
   github_app:
     app_id_secret: RELEASE_BOT_APP_ID
     private_key_secret: RELEASE_BOT_PRIVATE_KEY
 
+enforcement:
+  # github-app: preferred for cross-workflow automatic handoff.
+  # github-actions: same-run GITHUB_TOKEN writes plus explicit workflow_dispatch.
+  identity: github-app
+  # true reads protection rules and waits for required checks. false is the
+  # explicit self-check mode for repositories whose plan cannot expose
+  # Rulesets/branch protection (for example a free-plan private repository):
+  # script-side version, adjustment, package-identity, checksum, tag, and
+  # ancestry checks stay mandatory and must be recorded in the attempt ledger.
+  platform_gates: true
+  self_check_reason: ""
+
 branches:
   requirement_prefixes: [feature/, bugfix/]
   # Integration branch. integration_template is the only name source;
-  # {version} is major.minor.patch, so 5.1.3 becomes dev_5.1.3.
+  # {version} is major.minor.patch, so 5.1.3 becomes dev_5.1.3. Only the
+  # {version} placeholder is accepted.
   integration_template: dev_{version}
   # Visible pull-request branch. publish_template is the only name source;
   # {version} is major.minor.patch. A repository may replace the template.
   publish_template: publish_{version}
   publish_protected: true
   publish_direct_push: false
-  # Separate PR source for a protected default branch; the hidden candidate
-  # remains outside PRs. Start this branch from the exact recorded candidate.
+  # Separate PR source when the default branch requires a PR. It is not
+  # created for a policy-permitted direct fast-forward.
   finalization_template: finalize_{version}
   # Hidden candidate created by rebasing the merged publish branch onto the
-  # default branch. Remove after failure before tagging, or after verified
-  # finalization. Retain after tagging until ancestry verification passes.
-  release_candidate_template: release-candidate/{version}/{attempt}
+  # default branch. It lives under refs/release-candidates/, never refs/heads/,
+  # so it cannot be used as a PR head or base. Retain it after tagging until the
+  # default-branch ancestry check passes.
+  release_candidate_template: refs/release-candidates/{version}/{attempt}
   release_candidate_visible: false
-  delete_release_candidate_after_attempt: true
+  # Conditional deletion: an untagged failed candidate may be deleted; a tagged
+  # candidate is kept until verified finalization passes, regardless of either
+  # switch. Tagged candidates are never deleted before ancestry verification.
+  delete_untagged_failed_candidate: true
+  delete_candidate_after_verified_finalization: true
   tag_prefix: v
 
 source:
@@ -34,6 +60,16 @@ source:
   version_policy: TODO
   initialize_versions_on_integration_creation: true
   record_default_branch_baseline: true
+  # Only adjust a build/revision counter when the repository's authoritative
+  # version source already maintains one. Never add a new counter.
+  build_counter:
+    enabled: false
+    baseline_value: null
+    max_value: null
+    stable_commit_content: true
+  # Record an explicit decision when the first train tag differs in format from
+  # legacy tags (for example zero-padded v1.00.07 -> canonical v1.0.8).
+  first_release_tag_transition: null
   # An optional repository helper may implement initialization. Without one,
   # use equivalent Git/file operations under the configured version policy.
 
@@ -43,16 +79,26 @@ code_gates:
   publish: [publish-lint, publish-unit-test, source-review]
   candidate: [publish-lint, publish-unit-test, source-review]
   finalization: [publish-lint, publish-unit-test, source-review]
+  # Single-maintainer repositories cannot self-approve: use 0 and record the
+  # self-review path instead of copying 1 and locking the train.
   required_reviewers: 1
+  # Optional explicit required check names. Missing, skipped, or cancelled
+  # checks never count as success.
+  required_checks: []
 
 source_release:
   rebase_publish_onto_default: true
   push_rebased_publish_branch: false
   push_hidden_release_candidate: true
+  # When protection allows the automation identity to fast-forward the default
+  # branch without rewriting the candidate, no finalize_<version> branch or PR
+  # is created. Otherwise use the separate finalization PR path.
   default_merge_requires_pr: true
+  default_merge_methods: [merge-commit, fast-forward]
   resume_recorded_candidate_on_retry: true
   check_existing_remote_tag_before_packaging: true
   durable_attempt_record: required
+  durable_attempt_record_schema: references/attempt-record.schema.json
   retain_candidate_objects_and_packages_for_retry: true
   # Apply a permitted build-number change only on the hidden candidate,
   # after the rebase and before packaging, then require the gates again.
@@ -61,15 +107,30 @@ source_release:
   require_gates_after_build_number_adjustment: true
   # A repository-defined package must exist. Missing, failed, or never-run
   # packages block the tag and default-branch merge. No defined package flow
-  # may merge without a tag. build-pipeline-engineering supplies packaging.
+  # may merge without a tag; delete dev_<version> only after a fresh fetch and
+  # ancestor check prove the merge. build-pipeline-engineering supplies packaging.
   package_implementation: build-pipeline-engineering
   package_evidence:
     android: [apk, aab]
     windows: [exe, msi, msix, zip]
     macos: [dmg, pkg, app-zip]
+    linux: [deb, rpm, appimage, tar]
     ios: [ipa]
+  # Extension lists are examples, not an implicit whitelist: declare additional
+  # repository-defined artifacts here and resolve required packages from the
+  # active release matrix only.
+  declared_artifacts: []
   package_pass_without_definition: merge-without-tag
   package_missing_defined_output: fail
+  # Shared versioned handoff contract with build-pipeline-engineering.
+  build_handoff:
+    schema: references/build-handoff.schema.json
+    schema_version: 1
+    # build: build uploads once and returns a verifiable destination receipt.
+    # publish: build returns verified files and the publish implementation uploads.
+    upload_owner: build
+    require_receipt_before_tag: true
+    build_input_digest_required: true
   # GitHub Actions Artifacts is the only destination named by this Skill.
   default_publish_implementation: github-actions-artifacts
   publish_implementations: []
@@ -83,7 +144,6 @@ source_release:
   tag_exact_published_commit: true
   # Enforce on the protected default-branch path before packaging/publication.
   # A true fast-forward is allowed only when repository policy permits it.
-  default_merge_methods: [merge-commit, fast-forward]
   reject_rewriting_default_merge: true # No squash, rebase-and-merge, or cherry-pick.
   verify_remote_tag_matches_published_commit: true
   verify_tag_ancestor_of_fetched_default: true

@@ -1,0 +1,48 @@
+# Example contract-test workflow for a repository adopting source-version-train.
+# Copy and adapt paths/commands to the project. Keep the full unittest discovery
+# command (not only a single module) so same-name package/module conflicts fail.
+name: Source train contract tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Check Git plumbing preserves CRLF and UTF-8 bytes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import subprocess, tempfile
+          payload = b"name with space\r\n"
+          result = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=payload, capture_output=True)
+          assert result.returncode == 0, result.stderr
+          oid = result.stdout.decode().strip()
+          content = subprocess.run(["git", "cat-file", "blob", oid], capture_output=True, check=True).stdout
+          assert content == payload
+          PY
+      - name: Full test discovery
+        shell: bash
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+      - name: Cross-file contract checks
+        shell: bash
+        run: |
+          python3 -m py_compile skills/source-version-train/scripts/*.py
+          python3 skills/source-version-train/scripts/release_safety.py doctor --help >/dev/null
