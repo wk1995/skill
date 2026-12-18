@@ -1,0 +1,101 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp, rm, writeFile, readFile} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {FileSource, command} from '../scripts/workspace-sources.mjs';
+import {verifyDeliveredArchive} from '../scripts/verify-delivered-archive.mjs';
+import {FakeGitHub} from './fake-github.mjs';
+import {archiveFixture, initFixtureRepo} from './delivered-archive-fixture.mjs';
+
+const script=fileURLToPath(new URL('../scripts/verify-delivered-archive.mjs',import.meta.url));
+test('verification from committed files detects an ignored local round and confirms recovery from a fresh clone',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'delivered-history-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const repo=path.join(root,'source'),clean=path.join(root,'clean'),restored=path.join(root,'restored'),input=path.join(root,'expected.json');
+  const {definitions,state,expected}=archiveFixture();
+  await writeFile(input,JSON.stringify(expected));
+  await initFixtureRepo(repo);
+  const source=new FileSource({repoRoot:repo});
+  await source.initialize();await source.write(0,definitions);await source.commit(1);
+  await source.write(1,state);
+  const {generation}=JSON.parse(await readFile(path.join(repo,'testing/testflow/workspace.json'),'utf8'));
+  await writeFile(path.join(repo,'.git/info/exclude'),`/testing/testflow/snapshots/${generation}/\n`);
+  const run=repoRoot=>command(process.execPath,[script,'--repo-root',repoRoot,'--expect',input]);
+  await assert.rejects(run(repo),/old.*clean checkout/);
+  await command('git',['clone','--quiet','--no-local',repo,clean]);
+  await assert.rejects(run(clean),/Round old is missing/);
+  assert.deepEqual((await source.read()).state,state);
+  await writeFile(path.join(repo,'.git/info/exclude'),'');
+  await source.commit(2);
+  await command('git',['clone','--quiet','--no-local',repo,restored]);
+  const verified=JSON.parse(await run(restored));
+  assert.equal(verified.revision,2);
+  assert.match(verified.rounds[0].link,/round=old.*observation=original-observation/);
+  assert.deepEqual((await new FileSource({repoRoot:restored}).read()).state,state);
+  assert.equal(await command('git',['-C',restored,'status','--porcelain']),'');
+  await assert.rejects(verifyDeliveredArchive(new FileSource({repoRoot:restored}),[{...expected[0],source:'wrong'}]),/Round old: source differs/);
+  const env={...process.env,PATH:root};
+  await assert.rejects(command(process.execPath,[script,'--repo-root',restored,'--expect',input],{env}),/old.*git unavailable/);
+  await assert.rejects(command(process.execPath,[script,'--repo','owner\/repo','--expect',input],{env}),/old.*gh unavailable/);
+});
+
+test('published Issue reads identify the missing index, round snapshot and access errors and recover without writes',async()=>{
+  const {definitions,state,expected}=archiveFixture(),api=new FakeGitHub(),source=api.source();
+  await assert.rejects(verifyDeliveredArchive(source,expected),/old.*index or publication is missing/);
+  await source.initialize();await source.write(0,definitions);await source.write(1,state);
+  const loaded=await source.load(),index=api.items.get(source.index),writes=api.writes();
+  api.items.delete(source.index);
+  await assert.rejects(verifyDeliveredArchive(source,expected),/old.*index Issue #1 is missing or inaccessible/);
+  api.items.set(source.index,index);
+  const [commentId]=loaded.manifest.rounds.find(ref=>ref.key===JSON.stringify(['round','old'])).comments;
+  const comment=api.comments.get(commentId);
+  api.comments.delete(commentId);
+  await assert.rejects(verifyDeliveredArchive(source,expected),/round snapshot.*old.*missing, inaccessible or invalid/);
+  api.comments.set(commentId,comment);
+  api.fail=(method,route)=>method==='GET'&&route.endsWith('/comments/'+commentId)?'before':null;
+  await assert.rejects(verifyDeliveredArchive(source,expected),/round snapshot.*old.*network failure/);
+  api.fail=null;
+  const verified=await verifyDeliveredArchive(api.source(),expected);
+  assert.equal(verified.rounds[0].roundId,'old');
+  assert.equal(verified.rounds[0].verdict,'failed');
+  assert.match(verified.rounds[0].link,/round=old.*observation=original-observation/);
+  assert.deepEqual((await source.read()).state,state);
+  assert.equal(api.writes(),writes);
+});
+
+test('hidden working-tree pointers cannot substitute a different generation for the delivered commit',async t=>{
+  const repo=await mkdtemp(path.join(os.tmpdir(),'delivery-pointer-'));
+  t.after(()=>rm(repo,{recursive:true,force:true}));
+  await initFixtureRepo(repo);
+  const source=new FileSource({repoRoot:repo}),{definitions,state,expected}=archiveFixture();
+  const git=(...args)=>command('git',['-C',repo,...args]);
+  const pointer='testing/testflow/workspace.json',file=path.join(repo,pointer);
+  await source.initialize();
+  await source.write(0,definitions);
+  const original=await readFile(file);
+  await source.write(1,state);
+  const local=await readFile(file);
+  // Commit both generations but publish only the first one.
+  await writeFile(file,original);
+  await source.commit(1);
+  for(const flag of ['assume-unchanged','skip-worktree']){
+    await git('update-index','--'+flag,pointer);
+    await writeFile(file,local);
+    assert.equal(await git('status','--porcelain'),'');
+    const before=await git('ls-files','-v');
+    await assert.rejects(verifyDeliveredArchive(source,expected),/old.*committed/i);
+    assert.deepEqual(await readFile(file),local);
+    assert.equal(await git('ls-files','-v'),before);
+    await writeFile(file,original);
+    await git('update-index','--no-'+flag,pointer);
+    await assert.rejects(verifyDeliveredArchive(source,expected),/Round old is missing/);
+  }
+  await writeFile(file,local);
+  await source.commit(2);
+  const verified=await verifyDeliveredArchive(source,expected);
+  assert.equal(verified.revision,2);
+  assert.deepEqual(await verifyDeliveredArchive(source,expected),verified);
+  assert.equal(await git('status','--porcelain'),'');
+});
