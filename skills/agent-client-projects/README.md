@@ -2,19 +2,27 @@
 
 Language: [简体中文](README.zh-CN.md)
 
-Register local Git repositories and default base branches. Create requirement projects in an empty working directory or under a default parent. Link the root and each worktree in Codex, Orca and WorkBuddy, audit and repair registrations, consolidate worktrees, and save or restore layouts.
+Register local Git repositories and start requirements from an empty folder, a default parent or an existing project's repositories. New branches default to freshly fetched origin/main. Link the root and each worktree in Codex, Orca and WorkBuddy, audit and repair registrations, consolidate worktrees, and save or restore layouts.
 
 ## How To Use It
 
 ### Start from an empty folder
 
-1. “Register Android and iOS from my existing local projects. Use develop for Android and main for iOS.” You can also give absolute checkout paths. The Skill saves their main working directories and optional local base branches in `repositories.json` beside the default parent settings.
+1. “Register Android and iOS from my existing local projects.” You can also give absolute checkout paths. The Skill saves their main working directories and optional local base branches in `repositories.json` beside the default parent settings.
 2. Open an empty directory such as `~/requirements/glasses-health` and say “Start Glasses Health for Android and iOS. Use feature/glasses-health in each repository and link the project in Codex, Orca and WorkBuddy.”
 3. The directory you opened becomes the requirement root. Its children include the two worktrees and `.agent-client-project.json`. You can ask for a read-only preview before creation.
 
 An explicit path wins. Otherwise the Skill uses an empty current directory outside Git, then falls back to a named folder under the saved parent. Hidden files count as contents. Home, filesystem roots, the saved parent itself and folders inside a saved requirement are excluded from automatic selection. If you say “only use this empty folder”, the Skill stops when it is unsuitable.
 
+Before creating new branches, the Skill fetches the latest `origin/main` for each repository, including those given by path. If a fetch fails, creation stops before adding any worktree. To override the default, specify a starting ref for this request or save a local base branch when registering an alias. A one-time choice takes precedence. Existing branches and saved layouts keep their own commits.
+
 Ask to list, update or forget an alias at any time. A one-off path or branch overrides the saved preference for that request. Removing an alias keeps the repository and existing projects. See [registry commands](references/repository-registry.md).
+
+### Start B while working in A
+
+From A's root, a linked worktree or a folder inside it, say “Create requirement B.” By default the Skill uses all the main repositories recorded for A and keeps the same primary repository. B gets its own folder under the configured parent, or beside A if no parent is configured. Each new worktree starts on a new branch named after B's folder, using its repository's registered base or freshly fetched `origin/main`. A's feature commits and edits stay in A.
+
+To select just one repository, say “Create B for Android only.” To use another base, say “Create B from the local develop branch.”
 
 ### Other requests
 
@@ -71,6 +79,7 @@ See the [Skill instructions](SKILL.md) for path and worktree validation. Name th
 
 ## When It Triggers
 
+- Start a separate requirement from inside an existing requirement, even without naming repositories or branches.
 - Manage local repository aliases and base branches, or start a requirement from an empty directory using registered repositories.
 - Register, audit or restore the root and individual worktrees in Codex, Orca or WorkBuddy, including reusing a layout across clients.
 - Audit existing local projects or plan a repair without changing source folders.

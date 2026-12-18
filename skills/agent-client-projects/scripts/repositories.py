@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage local repository aliases and resolve their starting branches without changing Git."""
+"""Manage local aliases, resolve them offline, or explicitly refresh origin/main for creation."""
 
 import argparse
 import json
@@ -9,8 +9,9 @@ import stat
 import sys
 from tempfile import TemporaryDirectory
 
-from project_config import folded, git, git_path, main_worktree, require, unique_fields, worktrees
-from requirements_root import settings_file
+from project_config import (directory_chain, folded, git, git_path, main_worktree, read_config,
+                            require, unique_fields, worktrees)
+from requirements_root import enclosing_requirement, settings_file
 
 
 def alias_key(name):
@@ -66,10 +67,8 @@ def find_main(value):
     return str(main)
 
 
-def verify(key, item, override=None):
-    main = Path(item["main_worktree"])
+def resolve_base(main, branch):
     main_worktree(main)
-    branch = override if override is not None else item["base_branch"]
     commit = None
     if branch is not None:
         require(branch and not branch.startswith("-"), "Expected a local branch name")
@@ -77,14 +76,70 @@ def verify(key, item, override=None):
         git(main, "check-ref-format", ref)
         commit = git(main, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", allowed=(0, 1))
         require(commit, f"Missing local base branch {branch!r} in {main}")
-    return {"alias": key, "main_worktree": str(main), "base_branch": branch, "start_commit": commit}
+    return {"main_worktree": str(main), "base_branch": branch, "start_commit": commit}
+
+
+def verify(key, item, override=None):
+    branch = override if override is not None else item["base_branch"]
+    return {"alias": key, **resolve_base(Path(item["main_worktree"]), branch)}
+
+
+def from_current(cwd, registry):
+    """Reuse repository identities only. A new requirement is not a recovery."""
+    root = enclosing_requirement(Path(cwd).expanduser())
+    require(root is not None, f"No saved requirement containing {cwd}")
+    directory_chain(root, present=True)
+    _, config = read_config(root)
+    require(config is not None, f"Missing requirement config in {root}")
+    repositories = {}
+    primary = next(source["main_worktree"] for source in config["worktrees"]
+                   if source["path"] == config["primary_worktree"])
+    for source in config["worktrees"]:
+        linked = root / source["path"]
+        directory_chain(linked, present=True)
+        main = find_main(str(linked))
+        require(main == source["main_worktree"] and main != str(linked),
+                f"Linked worktree does not match its recorded main checkout: {linked}")
+        if main in repositories:
+            continue
+        bases = {item["base_branch"] for item in registry.values() if item["main_worktree"] == main}
+        require(len(bases) <= 1, f"Conflicting registered bases for {main}. Specify an alias or base.")
+        branch = next(iter(bases), None)
+        repositories[main] = {**resolve_base(Path(main), branch),
+                              "base_ref": f"refs/heads/{branch}" if branch else "refs/remotes/origin/main"}
+    return {"current_root": str(root), "primary_main_worktree": primary,
+            "repositories": list(repositories.values())}
+
+
+def fetch_main(directories):
+    """Refresh only the default starting ref, after checking the whole batch."""
+    mains = [Path(value) for value in directories]
+    ref = "refs/remotes/origin/main"
+    for main in mains:
+        main_worktree(main)
+        git(main, "remote", "get-url", "origin")
+        target = git(main, "symbolic-ref", "--quiet", ref, allowed=(0, 1))
+        require(target is None, f"Refusing to update symbolic {ref} in {main}")
+
+    commits = {}
+    for main in dict.fromkeys(mains):
+        git(main, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+            "--no-write-fetch-head", "--refmap=", "origin", f"refs/heads/main:{ref}")
+        commits[main] = git(main, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    return [{"main_worktree": str(main), "base_ref": ref, "start_commit": commits[main]}
+            for main in mains]
 
 
 def run(args):
+    if args.command == "fetch-main":
+        return fetch_main(args.directory)
+
     path = settings_file().with_name("repositories.json")
     original, data = read_registry(path)
     if args.command == "list":
         return data
+    if args.command == "from-current":
+        return from_current(args.cwd, data)
     if args.command == "resolve":
         keys = [alias_key(name) for name in args.alias]
         missing = [key for key in keys if key not in data]
@@ -121,6 +176,10 @@ def main():
     lookup = commands.add_parser("resolve", help="verify the complete set, preserving request order")
     lookup.add_argument("alias", nargs="+")
     lookup.add_argument("--base-branch", help="override the local starting branch for this lookup only")
+    context = commands.add_parser("from-current", help="infer main checkouts for a separate new requirement")
+    context.add_argument("--cwd", required=True, help="original absolute directory inside the saved requirement")
+    refresh = commands.add_parser("fetch-main", help="fetch origin/main for new requirement branches")
+    refresh.add_argument("directory", nargs="+", help="absolute path of a verified main checkout")
     remove = commands.add_parser("unregister", help="forget a mapping without touching Git or client projects")
     remove.add_argument("alias")
     try:

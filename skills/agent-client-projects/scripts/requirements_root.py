@@ -13,6 +13,40 @@ import sys
 from tempfile import TemporaryDirectory
 
 
+CONFIG_NAME = ".agent-client-project.json"
+
+
+def enclosing_requirement(cwd: Path):
+    """Find a saved requirement even from inside one of its Git worktrees."""
+    if not cwd.is_absolute() or not cwd.is_dir():
+        raise ValueError("The original working directory must be an existing absolute directory")
+    cwd = cwd.resolve(strict=True)
+    found = None
+    for node in (cwd, *cwd.parents):
+        marker = node / CONFIG_NAME
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            continue
+        if found is not None or not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Ambiguous or invalid requirement config: {marker}")
+        found = validate_directory_path(node, "The enclosing requirement")
+    return found
+
+
+def separate_destination(root: Path, current):
+    if current is not None and (
+        any(is_same_path(node, current) for node in (root, *root.parents))
+        or any(is_same_path(node, root) for node in current.parents)
+    ):
+        raise ValueError(f"The new requirement must be separate from {current}")
+    for node in root.parents:
+        marker = node / CONFIG_NAME
+        if marker.exists() or marker.is_symlink():
+            raise ValueError(f"The destination belongs to another requirement: {node}")
+    return root
+
+
 def is_same_path(left: Path, right: Path) -> bool:
     if left == right:
         return True
@@ -111,18 +145,18 @@ def default_parent(config: Path):
 def select_root(args):
     """Select without creating anything. Only new requirements use this heuristic."""
     label = "The requirement root"
-    if args.root is not None:
-        return {"root": str(directory_path(args.root, label)), "source": "explicit"}
-
     cwd = Path.cwd() if args.cwd is None else Path(args.cwd).expanduser()
-    if not cwd.is_absolute() or not cwd.is_dir():
-        raise ValueError("The original working directory must be an existing absolute directory")
+    current = enclosing_requirement(cwd)
+    if args.root is not None:
+        root = separate_destination(directory_path(args.root, label), current)
+        return {"root": str(root), "source": "explicit"}
+
     cwd = cwd.resolve(strict=True)
     parent = default_parent(checked_settings_file())
     if next(cwd.iterdir(), None) is None:
         try:
             candidate = validate_directory_path(cwd, label)
-            if any((node / ".agent-client-project.json").exists() for node in candidate.parents):
+            if current is not None:
                 raise ValueError("The current directory belongs to another requirement")
             if parent is not None and is_same_path(candidate, parent):
                 raise ValueError("The default parent cannot be used as the requirement root")
@@ -134,6 +168,10 @@ def select_root(args):
     elif args.current:
         raise ValueError("The current directory is not empty")
 
+    source = "default"
+    if parent is None and current is not None:
+        parent = current.parent
+        source = "sibling"
     if parent is None or args.folder is None:
         return None
     name = args.folder
@@ -141,12 +179,12 @@ def select_root(args):
             or "\\" in name or Path(name).anchor):
         raise ValueError("The requirement folder must be a single directory name")
     target = parent / name
-    root = validate_directory_path(target, label)
+    root = separate_destination(validate_directory_path(target, label), current)
     if target.is_symlink() or root != target:
         raise ValueError("The requirement folder must be a direct child of the default parent")
     if root.exists() and next(root.iterdir(), None) is not None:
         raise ValueError(f"Default destination already in use: {root}. Verify before explicit reuse")
-    return {"root": str(root), "source": "default"}
+    return {"root": str(root), "source": source}
 
 
 def main() -> int:
@@ -163,7 +201,7 @@ def main() -> int:
     mode = select.add_mutually_exclusive_group()
     mode.add_argument("--root", help="explicit path, overriding current directory and default parent")
     mode.add_argument("--current", action="store_true", help="require the empty current directory, never fall back")
-    select.add_argument("--folder", help="single folder name to use under the default parent on fallback")
+    select.add_argument("--folder", help="new folder under the default parent or beside the current requirement")
     args = parser.parse_args()
 
     try:

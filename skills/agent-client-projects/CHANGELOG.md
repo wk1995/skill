@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Start a separate requirement from inside a saved project. Verify and reuse its main repository identities and primary selection, resolve new bases independently, and place the new worktrees under a separate root. When no parent is configured, default to a sibling directory.
+
+- Fetch each repository's latest `origin/main` by default before creating new requirement branches. Stop on fetch failure before adding worktrees. To work offline, specify a local starting ref or save a local base branch. Existing branches, recovery and offline alias lookup are unchanged.
+
 - Register case-insensitive local repository aliases with optional base branches. Resolve linked worktrees to their main checkouts and revalidate repository paths and starting commits before creation. The registry is independent of the saved parent and existing snapshots.
 - For new requirements, prefer an eligible empty working directory over the saved parent. Explicit paths still win. Existing requirements keep their verified root. To force the previous location, specify the default parent and folder name.
 - Register the dedicated requirement root alongside every linked worktree in Codex, Orca and WorkBuddy. Existing worktree-only registrations can add the missing root in place. Preserve the primary worktree and the Git-only snapshot format.

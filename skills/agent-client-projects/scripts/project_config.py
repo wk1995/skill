@@ -12,10 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unicodedata
 
-from requirements_root import directory_path, ensure_outside_git
-
-
-CONFIG_NAME = ".agent-client-project.json"
+from requirements_root import CONFIG_NAME, directory_path, ensure_outside_git
 
 
 def require(condition, message):

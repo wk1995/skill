@@ -2,19 +2,27 @@
 
 语言：[English](README.md)
 
-注册本地 Git 仓库和默认基础分支，在当前空目录或默认父目录下创建需求项目。支持在 Codex、Orca 和 WorkBuddy 中关联需求根目录和各个 worktree，审计和修复关联、归拢 worktree，以及保存和恢复布局。
+注册本地 Git 仓库，在当前空目录或默认父目录下创建需求项目，也可沿用已有需求的仓库另建需求。新分支默认基于各仓库刚拉取的 origin/main 创建。支持在 Codex、Orca 和 WorkBuddy 中关联需求根目录和各个 worktree，审计和修复关联、归拢 worktree，以及保存和恢复布局。
 
 ## 如何使用
 
 ### 从空目录开始新需求
 
-1. 「从已有本地项目中注册 Android 和 iOS 仓库。Android 默认从 develop 开发，iOS 默认从 main 开发。」也可以提供仓库绝对路径。Skill 会把主工作目录和可选的本地基础分支保存在默认父目录配置旁的 `repositories.json` 中。
+1. 「从已有本地项目中注册 Android 和 iOS 仓库。」也可以提供仓库绝对路径。Skill 会把主工作目录和可选的本地基础分支保存在默认父目录配置旁的 `repositories.json` 中。
 2. 打开空目录，例如 `~/requirements/glasses-health`，然后说「新建眼镜健康需求，涉及 Android 和 iOS，两个仓库都用 feature/glasses-health 分支，同时关联到 Codex、Orca 和 WorkBuddy。」
 3. 打开的目录本身就是需求根目录，里面会有两个 worktree 和 `.agent-client-project.json`。创建前也可以要求只读预览。
 
 单次指定的路径优先。未指定时优先使用 Git 工作树之外的当前空目录，其次使用默认父目录下的需求子目录。隐藏文件也算内容。系统根目录、家目录、默认父目录本身和已保存需求的子目录不会被自动选中。如果明确说「只用当前空目录」，目录不合适时会暂停。
 
+创建新分支前，Skill 默认从各仓库拉取最新的 `origin/main`，直接提供路径时也一样。任一仓库拉取失败，本次不会创建任何 worktree。可在注册时指定本地基础分支，也可在本次需求中指定起点，后者优先。已有分支和已保存的布局保留原来的提交。
+
 可以随时要求列出、更新或取消仓库别名。临时指定路径或分支只影响本次操作。取消注册会保留仓库和已有项目。详见[仓库注册命令](references/repository-registry.md)。
+
+### 在需求 A 中创建需求 B
+
+在 A 的根目录、任一 worktree 或其子目录中直接说「创建需求 B」。默认沿用 A 记录的全部主仓库和主来源。B 会在配置的默认父目录下单独建目录，未配置时与 A 同级。各仓库以 B 的目录名创建新分支，起点使用注册时指定的基础分支，未指定时拉取最新的 `origin/main`。A 的功能提交和未提交改动都留在 A 中。
+
+也可以说「只为 Android 创建需求 B」，或「基于本地 develop 分支创建需求 B」。
 
 ### 其他常用请求
 
@@ -71,6 +79,7 @@ python3 scripts/project_config.py plan "$HOME/requirements/glasses-health" --cli
 
 ## 何时触发
 
+- 在现有需求中另建独立需求，可以省略仓库和分支名。
 - 管理本地仓库别名和基础分支，或在空目录中使用已注册的仓库发起新需求。
 - 在 Codex、Orca 或 WorkBuddy 中登记、审计或补回需求根目录与各个 worktree，或跨客户端复用已有布局。
 - 只读审计已有本地项目，或在修改来源目录前制定修复方案。

@@ -130,6 +130,145 @@ class ProjectSourcesTest(unittest.TestCase):
         self.assertEqual(list(self.cwd.iterdir()), [])
         self.assertTrue((android / "untracked").exists())
 
+    def requirement_a(self):
+        root = self.base / "requirements" / "A"
+        root.mkdir(parents=True)
+        repos = [self.repo(name) for name in ("Android", "iOS")]
+        for repo in repos:
+            linked = root / repo.name
+            self.git(repo, "worktree", "add", "-qb", "feature-A", linked)
+            self.git(linked, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "commit", "-qm", "only in A", "--allow-empty")
+            (linked / "unfinished").touch()
+        self.command("project_config.py", "capture", root, "--project", "A", "--primary", "iOS",
+                     "--worktree", "Android", "--worktree", "iOS")
+        return root, repos
+
+    def test_start_b_from_inside_a_uses_all_mains_and_fresh_remote_commits(self):
+        root, repos = self.requirement_a()
+        config = root / ".agent-client-project.json"
+        original = config.read_bytes()
+        nested = root / "Android" / "src"
+        nested.mkdir()
+        (root / "empty").mkdir()
+        tips = []
+        for repo in repos:
+            remote = self.repo("upstream " + repo.name)
+            self.git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "commit", "-qm", "new " + repo.name, "--allow-empty")
+            self.git(repo, "remote", "add", "origin", remote)
+            tips.append(self.git(remote, "rev-parse", "main"))
+        for cwd in (root, root / "empty", root / "iOS", nested):
+            with self.subTest(cwd=cwd):
+                result = self.registry_command("from-current", "--cwd", cwd)
+                self.assertEqual(result["current_root"], str(root))
+                self.assertEqual(result["primary_main_worktree"], str(repos[1]))
+                sources = result["repositories"]
+                self.assertEqual([s["main_worktree"] for s in sources], list(map(str, repos)))
+                self.assertTrue(all(s["base_ref"] == "refs/remotes/origin/main"
+                                    and s["start_commit"] is None for s in sources))
+                plan = json.loads(self.root("select", "--cwd", cwd, "--folder", "B"))
+                self.assertEqual(plan, {"root": str(root.parent / "B"), "source": "sibling"})
+        destination = Path(plan["root"])
+        self.assertFalse(destination.exists())
+        self.assertFalse(self.registry.exists())
+        starts = self.registry_command("fetch-main", *(s["main_worktree"] for s in sources))
+        destination.mkdir()
+        for repo, start, tip in zip(repos, starts, tips):
+            target = destination / repo.name
+            self.git(repo, "worktree", "add", "-qb", "B", "--", target, start["start_commit"])
+            self.assertEqual(self.git(target, "rev-parse", "HEAD"), tip)
+            self.assertNotEqual(tip, self.git(repo, "rev-parse", "feature-A"))
+            self.assertNotEqual(tip, self.git(repo, "rev-parse", "main"))
+            self.assertEqual(self.git(root / repo.name, "status", "--short", "--branch"),
+                             "## feature-A\n?? unfinished")
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_start_b_respects_defaults_and_rejects_conflicts(self):
+        root, (android, ios) = self.requirement_a()
+        reg = self.registry_command
+        self.root("set", self.base / "new parent")
+        selected = json.loads(self.root("select", "--cwd", root, "--folder", "B"))
+        self.assertEqual(selected, {"source": "default", "root": str(self.base / "new parent/B")})
+        for invalid in (root, root / "B", root.parent):
+            self.root("select", "--cwd", root, "--root", invalid, expected=2)
+        alias = self.base / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        self.root("select", "--cwd", root, "--root", alias / "B", expected=2)
+        if (root.parent / "a").exists():
+            self.root("select", "--cwd", root, "--root", root.parent / "a", expected=2)
+        self.root("set", root / "inside")
+        self.root("select", "--cwd", root / "Android", "--folder", "B", expected=2)
+        self.assertFalse((root / "inside").exists())
+        self.git(android, "branch", "develop")
+        reg("register", "app", android, "--base-branch", "develop")
+        android_base, ios_base = reg("from-current", "--cwd", root)["repositories"]
+        self.assertEqual(android_base["base_ref"], "refs/heads/develop")
+        self.assertEqual(android_base["start_commit"], self.git(android, "rev-parse", "develop"))
+        self.assertIsNone(ios_base["start_commit"])
+        reg("register", "second", android, "--base-branch", "main")
+        reg("from-current", "--cwd", root, expected=2)
+        reg("unregister", "second")
+        reg("from-current", "--cwd", self.cwd, expected=2)
+        self.git(ios, "worktree", "move", root / "iOS", self.base / "moved")
+        reg("from-current", "--cwd", root / "Android", expected=2)
+        self.assertFalse((root / "iOS").exists())
+
+    def test_new_branches_use_fresh_main_for_alias_and_explicit_path(self):
+        android, ios = self.repo("Android app"), self.repo("iOS")
+        reg = self.registry_command
+        reg("register", "眼镜 app Android", android)
+        original = self.registry.read_bytes()
+        tips = []
+        for repo in (android, ios):
+            upstream = self.repo("remote " + repo.name)
+            self.git(repo, "remote", "add", "origin", upstream)
+            self.git(repo, "fetch", "origin")
+            self.git(repo, "branch", "existing")
+            self.git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "commit", "-qm", repo.name, "--allow-empty")
+            self.git(upstream, "branch", "other")
+            self.git(upstream, "tag", "new-tag")
+            self.git(repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/mirror/*")
+            tips.append(self.git(upstream, "rev-parse", "HEAD"))
+            (repo / "local").touch()
+
+        alias, = reg("resolve", "眼镜 App Android")
+        self.assertIsNone(alias["start_commit"])
+        self.assertNotEqual(self.git(android, "rev-parse", "origin/main"), tips[0])
+        result = reg("fetch-main", alias["main_worktree"], ios)
+        self.assertEqual([item["start_commit"] for item in result], tips)
+        self.assertEqual(reg("fetch-main", android, ios), result)
+        for repo, item in zip((android, ios), result):
+            self.assertEqual(item["main_worktree"], str(repo))
+            self.assertEqual(self.git(repo, "rev-parse", item["base_ref"]), item["start_commit"])
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD"), self.git(repo, "rev-parse", "existing"))
+            self.assertEqual(self.git(repo, "status", "--short", "--branch"), "## main\n?? local")
+            self.assertEqual(self.git(repo, "for-each-ref", "refs/heads/mirror", "refs/tags"), "")
+            linked = self.base / ("feature " + repo.name)
+            self.git(repo, "worktree", "add", "-qb", "feature", "--", linked, item["start_commit"])
+            self.assertEqual(self.git(linked, "rev-parse", "HEAD"), item["start_commit"])
+        self.assertEqual(self.registry.read_bytes(), original)
+
+    def test_fetch_main_preflight_and_no_cached_fallback(self):
+        repo, upstream, other = self.repo("app"), self.repo("remote"), self.repo("other")
+        self.git(repo, "remote", "add", "origin", upstream)
+        reg = self.registry_command
+        for path in (other, self.cwd, "relative"):
+            reg("fetch-main", repo, path, expected=2)
+            self.assertEqual(self.git(repo, "for-each-ref", "refs/remotes"), "")
+        ref = "refs/remotes/origin/main"
+        self.git(repo, "symbolic-ref", ref, "refs/heads/main")
+        reg("fetch-main", repo, expected=2)
+        self.git(repo, "symbolic-ref", "--delete", ref)
+        saved, = reg("fetch-main", repo)
+        self.git(upstream, "branch", "-m", "other")
+        reg("fetch-main", repo, expected=2)
+        upstream.rename(self.base / "unavailable")
+        reg("fetch-main", repo, expected=2)
+        self.assertEqual(self.git(repo, "rev-parse", ref), saved["start_commit"])
+        self.assertFalse(self.registry.exists())
+
     def test_conflicts_and_stale_registrations(self):
         first, second = self.repo("one"), self.repo("two")
         self.git(first, "branch", "feature")
