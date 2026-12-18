@@ -71,7 +71,7 @@ python3 scripts/project_config.py plan "$HOME/requirements/glasses-health" --cli
 
 创建需求项目，或修复一个全部来源都位于需求根目录内的项目时，Skill 会把 `.agent-client-project.json` 保存到需求根目录。已有项目可以补建配置，分支或提交变更后也可以请 Skill 刷新。文件记录主来源，以及每个 worktree 的本机仓库主目录、相对路径、分支、完整提交、可用的上游引用和已初始化的子模块。恢复时，Skill 会核对完整布局，补回缺失的 worktree，再验证原项目的来源登记。恢复依赖 Git 中可用的提交，未提交改动需要另外备份。
 
-修复前，Skill 会检查当前项目挂载的每个工作树，以及选作替换项的已有 worktree。切换来源前会验证所需的已初始化子模块，包括嵌套子模块。发现已暂存、未暂存或未跟踪的改动就暂停。通过检查的 worktree 默认直接迁移。要保留原路径，可以明确说「不迁移已有 worktree」。桌面端无法更新来源时，Skill 会先完成 Git 修复，再列出需要手动切换的路径。被其他项目共用的 worktree 保留原路径，Skill 会为当前需求另建一个 worktree。
+修复前，Skill 会检查当前项目挂载的每个工作树，以及选作替换项的已有 worktree。切换来源前会验证所需的已初始化子模块，包括嵌套子模块。发现已暂存、未暂存或未跟踪的改动就暂停。通过检查的 worktree 默认直接迁移。首次迁移前会统一补齐所有目标的父目录，包括尚未创建的需求根目录。要保留原路径，可以明确说「不迁移已有 worktree」。桌面端无法更新来源时，Skill 会先完成 Git 修复，再列出需要手动切换的路径。被其他项目共用的 worktree 保留原路径，Skill 会为当前需求另建一个 worktree。
 
 未选中可用空目录时，若默认父目录为 `~/requirements`，「glasses 通知需求」可使用 `~/requirements/glasses 通知需求`，无需再次询问。单次操作指定的路径会覆盖默认值。可以保留项目显示名，并使用 `glasses-notifications` 之类的目录别名。如果无法确定目标目录，Skill 会先请你确定放在哪里。配置保存在本机的 `$XDG_CONFIG_HOME/agent-client-projects/config.json`；Windows 上未设置该变量时保存在 `%APPDATA%\agent-client-projects\config.json`；其余情况保存在 `~/.config/agent-client-projects/config.json`。可以用 `unset` 清除已保存的默认值；`set` 会拒绝文件系统根目录、家目录本身，以及任何位于 Git 工作树内的路径。Windows 上请用 `python` 或 `py -3` 代替 `python3`。
 

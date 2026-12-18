@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Prepare missing destination parents for the entire batch before moving worktrees, including managed recovery and reverse moves. Keep final destinations absent and audits read-only.
+
 - Start a separate requirement from inside a saved project. Verify and reuse its main repository identities and primary selection, resolve new bases independently, and place the new worktrees under a separate root. When no parent is configured, default to a sibling directory.
 
 - Fetch each repository's latest `origin/main` by default before creating new requirement branches. Stop on fetch failure before adding worktrees. To work offline, specify a local starting ref or save a local base branch. Existing branches, recovery and offline alias lookup are unchanged.
