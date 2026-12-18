@@ -60,14 +60,17 @@ document the result before choosing a level. Do not default to MAJOR to be safe.
 
 ## Increment Mechanics And Early Versions
 
-- Increment the selected part by exactly one and set every lower part to zero:
-  PATCH `1.2.3 -> 1.2.4`, MINOR `1.2.3 -> 1.3.0`, MAJOR `1.2.3 -> 2.0.0`.
+- Increase the selected part by one or more and set every lower part to zero:
+  PATCH `1.2.3 -> 1.2.4` or `1.2.5`, MINOR `1.2.3 -> 1.3.0` or `1.5.0`,
+  MAJOR `1.2.3 -> 2.0.0` or `3.0.0`. A skipped number is allowed when one
+  release covers several compatible increments of that same part.
 - Numbers have no decimal carry: `1.2.9 -> 1.2.10` for a fix, and
   `1.9.7 -> 1.10.0` for a compatible feature.
 - For one release, aggregate pending changes and use the highest required level
-  once. Three fixes plus one compatible feature mean `1.2.3 -> 1.3.0`.
-  Do not bump once per commit or skip version numbers without a release reason.
-- A new experimental component starts at `0.1.0`; a component with an explicitly
+  once. Three fixes plus one compatible feature mean at least
+  `1.2.3 -> 1.3.0`. Do not bump once per commit.
+- A new experimental component may use `0.0.1` or `0.1.0` during development; reassess its
+  release version when merging to the default branch. A component with an explicitly
   established stable contract may start at `1.0.0`.
 - This repository also protects documented compatibility during `0.x.x`:
   a fix is `0.2.3 -> 0.2.4`, a compatible feature is `0.2.3 -> 0.3.0`, and an
@@ -100,6 +103,23 @@ documentation is deliberately distributed in a new artifact, evaluate a PATCH
 artifact release while leaving unchanged Skill and adapter behavior versions
 alone. The future `.changes/` workflow mentioned in the root README is not a
 prerequisite: the change description and owning changelog carry this evidence.
+
+## Development And Release Finalization
+
+Keep ordinary development changes in `[Unreleased]` without bumping once per
+commit. At release finalization, assess all pending changes against the previous
+release, choose one version and write its dated evidence. For a new Skill, a
+feature branch's provisional version is not a published release; settle the
+initial version before distributing normal installations. Explicit test installs
+must retain their development origin independently of the version number.
+
+Never lower or reuse an already published version to undo development numbering.
+A higher local version can come from an unmerged development branch; it is not
+proof that its content is newer than the default branch. Compare source SHA,
+branch/channel and actual content before synchronizing. Unknown origins and
+unresolved differences require an explicit source. Rebuild from that source,
+snapshot replacements, and verify the installed same-Agent output. Keep origin
+evidence outside portable Skill files. See the [sync model](../skills/sync-skills/references/sync-model.md).
 
 ## CI Validation
 
@@ -167,7 +187,7 @@ evidence; they also do not count as duplicate or previously released entries.
 | `feature` | MINOR + 1, PATCH = 0 | None |
 | `breaking` | MAJOR + 1, MINOR = PATCH = 0, including `0.x.x -> 1.0.0` | `Breaking-Change` (old/new behavior and affected consumers), `Migration` (steps) |
 | `stable` | Only `0.x.x -> 1.0.0` | `Stable-Contract`, `Readiness` |
-| `initial` | New component at `0.1.0` or `1.0.0` | For `1.0.0`: `Stable-Contract`, `Readiness` |
+| `initial` | New component at provisional `0.0.1`, `0.1.0` or final `1.0.0` | For `1.0.0`: `Stable-Contract`, `Readiness` |
 
 A release declared as `fix` cannot change `1.2.3` to `2.0.0`. Downgrades, skipped
 numbers, missing resets, duplicate or reused release headings, and missing
@@ -185,3 +205,7 @@ change is real, and it does not enforce immutability of all historical content.
 Those decisions remain review requirements. Legacy/external sync parsing and
 standalone build parsing retain their compatibility; the strict release-format
 boundary introduced here is the repository CI validator.
+
+## First Merge With Development History
+
+A new component may first enter the default branch at a later version only when its current dated release entry explicitly declares `Initial-Version: 0.0.1` (or `0.1.0` / `1.0.0`). This records development history, not previously published releases. The owning changelog must contain the complete newest-first history from the current version down to that initial version. CI validates every entry independently: unique canonical version/date, non-future chronological dates, nonempty declarations, legal initial release, same-level increments and required breaking/stable evidence. Adapter and artifact histories remain separate. Without this declaration the original three initial values remain mandatory; an invalid/missing chain fails rather than falling back. Existing default-branch components still compare against their recorded base version, and this exception never permits downgrades or rewriting a published release.

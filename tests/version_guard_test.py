@@ -283,15 +283,29 @@ class VersionGuardTests(unittest.TestCase):
 
     def test_all_owners_reject_wrong_increments(self):
         for kind in ("skill", "adapter", "artifact"):
-            for value, change_type in (("1.2.2", "fix"), ("1.2.5", "fix"), ("2.0.0", "fix"),
-                                       ("1.3.1", "feature"), ("2.1.0", "breaking"),
-                                       ("3.0.0", "breaking"), ("2.0.0", "stable")):
+            for value, change_type in (("1.2.2", "fix"), ("2.0.0", "fix"),
+                                       ("1.3.1", "feature"), ("1.2.0", "feature"),
+                                       ("2.1.0", "breaking"), ("1.0.0", "breaking"),
+                                       ("2.0.0", "stable")):
                 with self.subTest(kind=kind, version=value, change=change_type):
                     self.reset()
                     self.set_version(kind, value)
                     self.add_release(kind, value, change_type)
                     self.commit()
                     self.run_guard("does not match Change-Type")
+
+    def test_all_owners_allow_skipped_numbers_at_the_selected_level(self):
+        for kind in ("skill", "adapter", "artifact"):
+            for value, change_type, extra in (
+                ("1.2.5", "fix", ""), ("1.5.0", "feature", ""),
+                ("3.0.0", "breaking", "- Breaking-Change: Old command removed; use new command.\n- Migration: Replace old calls with new calls.\n"),
+            ):
+                with self.subTest(kind=kind, version=value):
+                    self.reset()
+                    self.set_version(kind, value)
+                    self.add_release(kind, value, change_type, extra)
+                    self.commit()
+                    self.run_guard()
 
     def test_all_owners_require_new_changelog_and_breaking_evidence(self):
         for kind in ("skill", "adapter", "artifact"):
@@ -388,15 +402,104 @@ class VersionGuardTests(unittest.TestCase):
         shutil.rmtree(self.root / "platforms")
         self.git("commit", "-qam", "[codex] Empty component baseline")
         baseline = self.git("rev-parse", "HEAD")
-        for value in ("0.1.0", "1.0.0", "0.0.1"):
-            with self.subTest(version=value):
-                self.git("reset", "--hard", baseline)
-                self.git("checkout", self.base, "--", "skills", "platforms")
-                for kind in ("skill", "adapter", "artifact"):
-                    self.set_version(kind, value)
-                    self.add_release(kind, value, "initial", "- Stable-Contract: Supported inputs.\n- Readiness: Workflows tested.\n")
+        for kind in ("skill", "adapter", "artifact"):
+            for value in ("0.0.1", "0.1.0", "1.0.0", "0.0.0", "0.0.2", "0.2.0"):
+                with self.subTest(kind=kind, version=value):
+                    self.git("reset", "--hard", baseline)
+                    self.git("checkout", self.base, "--", "skills", "platforms")
+                    for owner in ("skill", "adapter", "artifact"):
+                        version = value if owner == kind else "0.1.0"
+                        self.set_version(owner, version)
+                        self.add_release(owner, version, "initial", "- Stable-Contract: Supported inputs.\n- Readiness: Workflows tested.\n")
+                    self.commit()
+                    expected = None if value in {"0.0.1", "0.1.0", "1.0.0"} else "new components require"
+                    for mode in ("pr", "push"):
+                        self.run_guard(expected, base=baseline, mode=mode)
+                        self.run_guard(expected, base=baseline, mode=mode)
+
+    def test_first_merge_history_requires_explicit_validated_owner_chain(self):
+        for kind in ("skill", "adapter", "artifact"):
+            with self.subTest(kind=kind):
+                self.reset()
+                owner = self.root / ("skills" if kind == "skill" else "platforms")
+                shutil.rmtree(owner)
+                baseline = self.commit()
+                self.git("checkout", self.base, "--", str(owner.relative_to(self.root)))
+                log = (self.skill if kind == "skill" else self.adapter).with_name("CHANGELOG.md")
+                log.write_text("# Changelog\n\n## [Unreleased]\n\n")
+                for field in (("skill",) if kind == "skill" else ("adapter", "artifact")):
+                    value = "0.0.1" if field == kind else "0.1.0"
+                    self.set_version(field, value)
+                    self.add_release(field, value, "initial")
+                self.set_version(kind, "0.0.3")
+                self.add_release(kind, "0.0.2", "fix")
+                self.add_release(kind, "0.0.3", "fix", "- Initial-Version: 0.0.1\n")
+                valid = log.read_text()
                 self.commit()
-                self.run_guard(None if value != "0.0.1" else "new components require", base=baseline)
+                for mode in ("pr", "push"):
+                    self.run_guard(base=baseline, mode=mode)
+                    self.run_guard(base=baseline, mode=mode)
+                prefix = "artifact " if kind == "artifact" else ""
+                edits = [
+                    (lambda text: text.replace("- Initial-Version: 0.0.1", "- Initial-Version: 0.0.9"), "Initial-Version"),
+                    (lambda text: text.replace("- Initial-Version: 0.0.1", "- Initial-Version: 0.0.1\n- Initial-Version: 0.0.1"), "Initial-Version"),
+                    (lambda text: text.replace(f"## [{prefix}0.0.2]", f"## [{prefix}0.2.0]"), "does not match"),
+                    (lambda text: text.replace(f"## [{prefix}0.0.2] - 2026-01-02", f"## [{prefix}0.0.2] - 2026-01-03"), "chronological"),
+                    (lambda text: text.replace(f"## [{prefix}0.0.2] - 2026-01-02", f"## [{prefix}0.0.2] - 2999-01-01"), "future"),
+                    (lambda text: text.replace("- Initial-Version: 0.0.1", ""), "new components require"),
+                ]
+                for edit, expected in edits:
+                    with self.subTest(kind=kind, rejection=expected):
+                        log.write_text(edit(valid))
+                        self.commit()
+                        for mode in ("pr", "push"):
+                            self.run_guard(expected, base=baseline, mode=mode)
+                log.write_text(valid)
+                self.commit()
+                for mode in ("pr", "push"):
+                    self.run_guard(base=baseline, mode=mode)
+
+    def test_small_initial_requires_release_evidence(self):
+        for kind in ("skill", "adapter", "artifact"):
+            with self.subTest(kind=kind):
+                self.reset()
+                owner = self.root / ("skills" if kind == "skill" else "platforms")
+                shutil.rmtree(owner)
+                baseline = self.commit()
+                self.git("checkout", self.base, "--", str(owner.relative_to(self.root)))
+                # Keep a sibling valid so it cannot mask the selected field's failure.
+                for field in (("skill",) if kind == "skill" else ("adapter", "artifact")):
+                    value = "0.0.1" if field == kind else "0.1.0"
+                    self.set_version(field, value)
+                    if field != kind:
+                        self.add_release(field, value, "initial")
+                self.commit()
+                for mode in ("pr", "push"):
+                    self.run_guard("require one new release entry", base=baseline, mode=mode)
+                self.add_release(kind, "0.0.1", "fix")
+                self.commit()
+                for mode in ("pr", "push"):
+                    self.run_guard("new components require", base=baseline, mode=mode)
+                log = (self.skill if kind == "skill" else self.adapter).with_name("CHANGELOG.md")
+                log.write_text(log.read_text().replace("- Change-Type: fix", "- Change-Type: initial"))
+                self.commit()
+                for mode in ("pr", "push"):
+                    self.run_guard(base=baseline, mode=mode)
+                    self.run_guard(base=baseline, mode=mode)
+
+    def test_followup_releases_after_small_initial(self):
+        for kind in ("skill", "adapter", "artifact"):
+            for value, change_type in (("0.0.2", "fix"), ("0.1.0", "feature")):
+                with self.subTest(kind=kind, version=value):
+                    self.reset()
+                    self.set_version(kind, "0.0.1")
+                    self.add_release(kind, "0.0.1", "initial")
+                    baseline = self.commit()
+                    self.set_version(kind, value)
+                    self.add_release(kind, value, change_type)
+                    self.commit()
+                    for mode in ("pr", "push"):
+                        self.run_guard(base=baseline, mode=mode)
 
     def test_numeric_parts_do_not_carry_at_nine(self):
         for kind in ("skill", "adapter", "artifact"):
@@ -413,15 +516,15 @@ class VersionGuardTests(unittest.TestCase):
         self.assertEqual(version_guard.version_parts("9" * 5000 + ".0.0", "test")[1:], ("0", "0"))
 
     def test_skill_rename_preserves_version_history(self):
-        self.set_version("skill", "1.2.5")
-        self.add_release("skill", "1.2.5", "fix")
+        self.set_version("skill", "1.3.0")
+        self.add_release("skill", "1.3.0", "fix")
         self.skill.parent.rename(self.skill.parent.with_name("renamed"))
         self.commit()
         self.run_guard("does not match Change-Type")
         moved = self.root / "skills/renamed/SKILL.md"
-        moved.write_text(moved.read_text().replace("1.2.5", "1.2.4"))
+        moved.write_text(moved.read_text().replace("1.3.0", "1.2.4"))
         log = moved.with_name("CHANGELOG.md")
-        log.write_text(log.read_text().replace("1.2.5", "1.2.4"))
+        log.write_text(log.read_text().replace("[1.3.0]", "[1.2.4]"))
         self.commit()
         self.run_guard()
 
@@ -503,16 +606,18 @@ class VersionGuardTests(unittest.TestCase):
     def test_push_all_owners_allow_only_single_step_upgrades(self):
         for kind in ("skill", "adapter", "artifact"):
             for value, change_type, extra in (
-                ("1.2.4", "fix", ""), ("1.3.0", "feature", ""),
+                ("1.2.4", "fix", ""), ("1.2.5", "fix", ""), ("1.3.0", "feature", ""),
+                ("1.5.0", "feature", ""),
                 ("2.0.0", "breaking", "- Breaking-Change: Old command removed.\n- Migration: Switch to the new command.\n"),
-                ("1.2.5", "fix", ""), ("1.3.1", "feature", ""), ("3.0.0", "breaking", ""),
+                ("3.0.0", "breaking", "- Breaking-Change: Old command removed.\n- Migration: Switch to the new command.\n"),
+                ("1.3.1", "feature", ""), ("2.1.0", "breaking", ""),
             ):
                 with self.subTest(kind=kind, version=value):
                     self.reset()
                     self.set_version(kind, value)
                     self.add_release(kind, value, change_type, extra)
                     after = self.commit()
-                    expected = None if value in {"1.2.4", "1.3.0", "2.0.0"} else "does not match Change-Type"
+                    expected = None if value not in {"1.3.1", "2.1.0"} else "does not match Change-Type"
                     self.run_guard(expected, mode="push", head=after)
 
     def test_push_uses_event_before_not_last_commit(self):
@@ -524,9 +629,9 @@ class VersionGuardTests(unittest.TestCase):
         self.set_version("skill", "1.2.5")
         self.add_release("skill", "1.2.5", "fix")
         second = self.commit()
-        # Two separate pushes are valid; the same two commits in one push skip a version.
+        # Separate pushes and one combined push may both advance the same part.
         self.run_guard(mode="push", base=first, head=second)
-        self.run_guard("does not match Change-Type", mode="push", head=second)
+        self.run_guard(mode="push", head=second)
 
     def test_push_rejects_rewinds_and_divergent_history(self):
         self.write(self.root / "README.md", "First timeline.\n")

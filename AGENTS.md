@@ -36,7 +36,25 @@ Avoid duplicating the full agent procedure from `SKILL.md`. Link to it for detai
 
 ## Repository Documentation
 
-When adding or removing a Skill, update both root catalogs in the same change:
+Both root READMEs must keep their `## Skills` catalogs synchronized with the
+current Skills. Update `README.md` and `README.zh-CN.md` in the same change whenever:
+
+- A Skill is added or removed.
+- A Skill's name or directory changes, including its catalog name or documentation links.
+- A Skill's purpose, supported capabilities, scope, or trigger guidance changes in a way that affects its catalog summary.
+
+List each Skill once in the existing `## Skills` table. Capability additions to
+an existing Skill belong in that Skill's row; do not create another Skill row for
+the same Skill or a standalone root README section for its capabilities or usage.
+Keep detailed workflows and examples in the Skill's own bilingual READMEs.
+
+Keep the catalog sources aligned before regenerating: the English purpose is
+taken from `SKILL.md`'s `description`, and the Chinese purpose is taken from the
+first body paragraph of `skills/<skill-name>/README.zh-CN.md`. When the name or
+purpose changes, update the source metadata and both Skill READMEs as applicable,
+then regenerate both root catalogs rather than editing generated rows by hand.
+
+Preserve language-specific documentation links:
 
 - In `README.md`, link every Skill to its English `skills/<skill-name>/README.md` only.
 - In `README.zh-CN.md`, link every Skill to its Chinese `skills/<skill-name>/README.zh-CN.md` only.
@@ -45,16 +63,42 @@ Do not mix English and Chinese Skill README links within either root catalog.
 
 ## Catalog Generation And Pull Requests
 
-The Skills tables in the root READMEs are generated. After adding, removing, or changing a Skill, run:
+The Skills tables in the root READMEs are generated. After adding, removing,
+renaming, or changing a Skill (including its purpose or capabilities), run:
 
 ```bash
 python scripts/skill_catalog.py --write
 python scripts/skill_catalog.py --check
 ```
 
+Inspect both root README diffs to confirm the Skill name, purpose, and links are
+current and equivalent across languages. A catalog-affecting change is incomplete
+until both catalogs are synchronized and the check passes.
+
 The `skill-catalog` GitHub Actions check validates every Skill and both generated catalogs on PRs targeting `main`. A PR cannot merge until the check passes. For an internal PR, the workflow can commit catalog updates back to its source branch only when the repository provides `SKILL_CATALOG_TOKEN`; never grant this token permission to bypass `main` branch protection. Fork PRs must include generated catalog changes in their own commits.
 
 `agent-builds/` is the boundary for per-Skill Agent overrides. A platform subdirectory is optional and must match an adapter under `platforms/<agent>/`; for example, Codex UI metadata belongs at `agent-builds/codex/agents/openai.yaml`. If a Skill needs no override yet, retain the otherwise-empty directory with `.gitkeep`. Optional core directories such as `scripts/`, `references/`, `assets/`, `src/`, and `tests/` should be added only when the Skill needs them.
+
+## Skill Issue Labels
+
+Every Skill owns exactly one issue label whose name is its directory name, with
+the description `Issues related to the <name> Skill.` and color `1D76DB`. The
+`skill-labels` workflow reconciles the label set with `skills/` on every push to
+the default branch; do not create or rename these labels by hand.
+
+Renaming a Skill must rename its label, never delete and recreate it: deleting a
+label removes it from every issue and pull request that carries it, while a
+rename keeps the association. `metadata.sync_id` must stay unchanged across the
+rename so the workflow can classify the change as a rename. A removed Skill
+leaves its label in place as an orphan; deleting it is a separate, explicit
+`--prune` decision.
+
+```bash
+python3 scripts/skill_labels.py --repository <owner/name> --check
+```
+
+See [docs/skill-issue-labels.md](docs/skill-issue-labels.md) for the label
+contract, the rename evidence, and repair procedures.
 
 ## Agent Adapter Rules
 
@@ -90,7 +134,7 @@ reviewing a version. These rules apply to Skill `metadata.version`, adapter
 boundary; they do not apply to integer schema versions or external projects.
 
 Run `python3 scripts/version_guard.py --base <PR-base>` on committed changes.
-The required CI gate checks canonical formats, one-step increments, and changelog
+The required CI gate checks canonical formats, same-level increments, and changelog
 declarations before catalog generation. Every new or changed version needs
 `Change-Type`, `Summary`, and `Compatibility` bullets in its dated release entry;
 breaking releases also need `Breaking-Change` and `Migration`, and first-stable
@@ -100,10 +144,9 @@ See the policy's CI section for enum values and initial-release requirements.
 CI validates declared impact; reviewers must still verify the declaration.
 After updates to the default branch, the `default-branch-version` workflow also
 checks the entire push with `--mode push --base <event.before> --head <event.after>`.
-Use the event's previous tip, not `HEAD^`; two increments of the same selected
-part in one push must not be accepted as one. Existing versions may stay unchanged;
-changed versions must increment exactly one selected part by one and reset all
-lower parts.
+Use the event's previous tip, not `HEAD^`. Existing versions may stay unchanged.
+A changed version must advance one selected part by one or more and reset all
+lower parts, including when one push contains several increments of that part.
 
 - Use exactly `MAJOR.MINOR.PATCH`: three non-negative decimal integers without
   leading zeroes, a `v` prefix, prerelease suffixes, or build metadata.
@@ -118,8 +161,8 @@ lower parts.
 - Apply the same impact rules to `0.x.x`; promotion to `1.0.0` may also explicitly
   declare the first stable contract, but must not disguise an ordinary fix.
 - Compare all changes since the last release of the same component. Increment
-  only the highest required level once, by one, and reset lower levels. Do not
-  bump once per commit or carry digits at nine (`1.2.9 -> 1.2.10`).
+  only the highest required level once, by one or more, and reset lower levels.
+  Do not bump once per commit or carry digits at nine (`1.2.9 -> 1.2.10`).
 - Documentation-only clarifications, tests, and repository maintenance do not
   require a component bump when behavior and its contract stay unchanged.
   Agent-facing instructions that change behavior are not documentation-only.
@@ -127,6 +170,19 @@ lower parts.
   evidence, and migration needs in the change description. Record released
   changes in the owning changelog with a UTC date; keep pending changes under
   `[Unreleased]`. Never rewrite a published version to distribute different content.
+
+## Development Builds And Skill Synchronization
+
+- Keep development edits under `[Unreleased]`; determine the component release
+  version once during release finalization. Branch-only version labels do not
+  establish a published release. Never renumber a published release.
+- Default-branch synchronization must inspect provenance and content differences
+  before treating a higher local version as newer. Require an explicit source
+  for unresolved divergence; do not choose by timestamps.
+- Build from the selected current source before installation and verify the
+  source/build/install chain. Development or unknown-origin installs require
+  explicit test intent. Keep Git SHA, branch, channel and digest evidence in
+  external synchronization state or build manifests, not portable Skill inputs.
 
 ## Changelog Requirement
 
