@@ -1,0 +1,17 @@
+# WorkBuddy groups with local folders
+
+Target the requested desktop product, local host and account. These controls apply to China WorkBuddy. WorkBuddy AI is a separate client. For an explicit international request verify that edition's actual controls and limits first. A single-folder workspace or an IDE task filter cannot stand in for a multi-folder group. Never silently switch products.
+
+## Inspect and plan
+
+1. Use a supported client action or the desktop UI. Inspect **分组 → ⋯ → 编辑分组** for the complete linked folder paths and **主要** marker. Match the group identity, account and canonical paths. Resolve name collisions or a matching folder set under a different name before writing. Treat unreadable paths as unknown. A task directory cannot prove the group's membership. Skip unrelated task-only groups during Git audits.
+2. A repository group links only the main checkout. A requirement group links the dedicated requirement root once and each verified worktree separately. Exclude the shared default parent and main checkouts. Existing local repositories can supply these worktrees without creating separate groups for them. Preserve the mapped primary on repair, use the saved primary on recovery, and default to the first requested worktree on creation, even when the root is listed first.
+3. Before any Git or client mutation, check the complete proposed group. China WorkBuddy allows up to 16 linked folders, leaving room for 15 worktrees alongside the required root. Require a nonblank group name of at most 255 characters, unique among siblings, without `\ / : * ? " < > |`. Resolve invalid names or excess sources with the user. Never drop the root or children to fit, or silently split a group. For a saved layout run `python3 scripts/project_config.py plan "<root>" --client workbuddy` and compare `group_name`, `linked_folders` and `primary_folder` with the desktop. If the user supplies a different group name, append `--group-name "<name>"` to preview it without changing the saved project name. For a read-only audit, report the differences and stop.
+
+## Apply after Git verification
+
+- To create, use **分组 → 新建分组**, enter the verified name and use **关联电脑上的文件夹** for each source. For a repair or recovery, edit the original group in place. Recreate a missing group only within scope. Skip paths already present. Preserve existing tasks and unrelated links.
+- Add replacements and choose **设为主要** on the mapped primary before removing verified obsolete links in the same edit. At capacity, use a supported unsaved edit to exchange links and set the primary before saving. If this cannot be done safely, leave the group unchanged and report the exact pending changes. Never remove the group, delete files or move tasks to change folder links.
+- Save and reopen **编辑分组**. Confirm the same group, exact path set without duplicates and the primary marker (a sole folder is primary). If the client collapses parent and child links, mark the registration incomplete. Report any unexpected extra links instead of silently dropping them. If controls or readback are unavailable, report the pending group name, full paths, primary and manual steps. Reinspect before retrying. Never edit private client state.
+
+[WorkBuddy group and folder management](https://www.workbuddy.cn/docs/workbuddy/Task-Management) · [WorkBuddy AI workspace management](https://www.workbuddy.ai/docs/workbuddy/Task-Management)
