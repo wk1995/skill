@@ -145,3 +145,45 @@ test('Git diagnostics do not refresh or lock the index while testing data is bei
 test('unborn repositories reject initialization before creating any test data',async t=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'testflow-unborn-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));await command('git',['init','-q',root]);await assert.rejects(new FileSource({repoRoot:root}).initialize(),/revision|HEAD/);assert.deepEqual(await fs.readdir(root),['.git']);
 });
+
+test('editing an earlier plan keeps order, frozen history and both authoritative sources in sync',async t=>{
+  const api=new FakeGitHub();
+  for(const source of [api.source(),new FileSource({repoRoot:await fixture(t)})]){
+    await source.initialize();
+    const original=oneRevision(m.importPlan(running(),{...plan(),id:'other'}),m.empty());
+    await source.write(0,original);
+    const next=m.editCase(original,'p',{...original.plans[0].cases[0],title:'Updated'});
+    await source.write(1,next);
+    assert.deepEqual(next.plans.map(p=>p.id),['p','other']);
+    assert.deepEqual(next.plans[1],original.plans[1]);
+    assert.deepEqual(next.rounds,original.rounds);
+    assert.deepEqual((await source.read()).state,next);
+    const count=api.writes();
+    await source.write(2,m.importPlan(next,structuredClone(next.plans[0])));
+    assert.equal(api.writes(),count);
+    assert.throws(()=>m.importPlan(next,original.plans[0]),/Stale/);
+    assert.deepEqual((await source.read()).state,next);
+  }
+});
+
+test('case definitions reject execution fields before edits, imports or source writes',async t=>{
+  const api=new FakeGitHub(),original=oneRevision(running(),m.empty()),before=structuredClone(original);
+  const sources=[api.source(),new FileSource({repoRoot:await fixture(t)})];
+  for(const source of sources){await source.initialize();await source.write(0,original);}
+  const count=api.writes();
+  for(const field of ['status','result','observations']){
+    const item={...plan().cases[0],[field]:field==='observations'?[]:'passed'};
+    assert.throws(()=>m.editCase(original,'p',item),/execution field/);
+    assert.throws(()=>m.importPlan(m.empty(),{...plan(),cases:[item]}),/execution field/);
+    for(const collection of ['plans','rounds']){
+      const invalid=structuredClone(original);
+      invalid.revision++;
+      invalid[collection][0].cases[0][field]=item[field];
+      assert.throws(()=>m.importArchive(m.empty(),invalid),/execution field/);
+      for(const source of sources)await assert.rejects(source.write(1,invalid),/execution field/);
+    }
+  }
+  assert.deepEqual(original,before);
+  assert.equal(api.writes(),count);
+  for(const source of sources)assert.deepEqual((await source.read()).state,before);
+});

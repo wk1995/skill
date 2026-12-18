@@ -19,8 +19,20 @@ try{
   const app=await createWorkbenchServer({source});apps.push(app);const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[];page.on('pageerror',e=>errors.push(e.message));await page.goto(app.url);
   await page.locator('#initialize-source').waitFor({state:'visible'});assert((await page.locator('#source-status').textContent()).includes(mode==='github-issues'?'GitHub Issues':'仓库文件'));
   await page.locator('#initialize-source').click();await until(async()=>(await source.read()).info.initialized);
+  if(mode==='repository-files'){
+    await page.waitForFunction(()=>document.documentElement.dataset.busy==='false');
+    assert(await page.locator('#commit-source').isEnabled(),'Initialization leaves pending files to commit');
+    await page.locator('#commit-source').click();
+    await page.waitForFunction(()=>document.documentElement.dataset.busy==='false');
+    assert(!(await source.read()).info.dirty);
+    assert(await page.locator('#commit-source').isDisabled(),'A clean workspace must disable commit');
+  }
   const plan={id:'fixture-plan',revision:0,version:'fixture-version',title:'Disposable adapter acceptance',source:'fixture-sha',build:'',pr:'',cases:[{id:'S',title:'Smoke fixture',priority:'P0',types:['smoke'],preconditions:'Fixture only',steps:'Execute fixture',expected:'Observe fixture'}]};
   await page.locator('#json-form').evaluate(form=>form.parentElement.open=true);await page.locator('#json-form textarea').fill(JSON.stringify(plan));await page.locator('#json-form button').click();await page.locator('#detail h2').filter({hasText:'Smoke fixture'}).waitFor();
+  if(mode==='repository-files'){
+    await page.waitForFunction(()=>document.documentElement.dataset.busy==='false');
+    assert(await page.locator('#commit-source').isEnabled(),'Saving a plan must re-enable commit');
+  }
   await page.locator('#cases-view').click();await page.locator('#round-form').evaluate(form=>form.parentElement.open=true);await page.locator('#round-form [name=name]').fill('Fixture round');await page.locator('#round-form [name=cases]').fill('S');await page.locator('#preview-round').click();await page.locator('#round-form [name=confirmed]').check();await page.locator('#round-form button[type=submit]').click();await page.locator('#observation-form').waitFor();
   await page.locator('#environment-form').evaluate(form=>form.parentElement.open=true);await page.locator('#environment-form [name=label]').fill('Fixture browser');await page.locator('#environment-form [name=configuration]').fill('Disposable browser; no real device');await page.locator('#environment-form button').click();await until(async()=>(await source.read()).state.environments.length===1);
   await page.getByRole('button',{name:'加入本轮',exact:true}).click();await until(async()=>(await source.read()).state.rounds[0].environments.length===1);

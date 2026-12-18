@@ -33,7 +33,7 @@ let pendingAction=false,queuedHash=null;
 async function busy(action){
   if(pendingAction)throw new Error('正在处理上一次操作，请等待结果');pendingAction=true;document.documentElement.dataset.busy='true';
   const controls=[...document.querySelectorAll('button,input,select,textarea')].map(node=>[node,node.disabled]);for(const [node] of controls)node.disabled=true;
-  try{return await action();}finally{for(const [node,disabled] of controls)if(node.isConnected)node.disabled=disabled;pendingAction=false;document.documentElement.dataset.busy='false';updateRoundPreview();if(queuedHash!==null){const target=queuedHash;queuedHash=null;queueMicrotask(()=>{if(location.hash!==target)location.hash=target;else window.dispatchEvent(new HashChangeEvent('hashchange'));});}}
+  try{return await action();}finally{for(const [node,disabled] of controls)if(node.isConnected)node.disabled=disabled;pendingAction=false;document.documentElement.dataset.busy='false';renderSource();updateRoundPreview();if(queuedHash!==null){const target=queuedHash;queuedHash=null;queueMicrotask(()=>{if(location.hash!==target)location.hash=target;else window.dispatchEvent(new HashChangeEvent('hashchange'));});}}
 }
 async function save(action,onSuccess=()=>{}) {
   try {return await busy(async()=>{message('正在保存，请等待主数据源确认…');state=await update(db,state.revision,action);onSuccess();if(linkError)readLocation();render();message(db.info?.mode==='github-issues'?'已核验保存到 GitHub Issues':db.info?.mode==='repository-files'?'已保存到仓库工作区 · 尚未提交 Git':'已保存至浏览器预览 · 尚未同步主数据源');return true;}); }

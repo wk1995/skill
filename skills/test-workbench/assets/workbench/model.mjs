@@ -39,6 +39,10 @@ function timestamp(value, label) {
   require(new Date(`${value.slice(0,10)}T00:00:00Z`).toISOString().slice(0,10) === value.slice(0,10), `${label}: invalid calendar date`);
 }
 function validateCase(item) {
+  require(object(item), 'case: object required');
+  for (const field of ['status', 'result', 'observations']) {
+    require(!Object.hasOwn(item, field), `case: execution field ${field} belongs to a round observation`);
+  }
   for (const key of ['id', 'title', 'priority', 'steps', 'expected']) text(item[key], `case.${key}`);
   text(item.preconditions, 'case.preconditions', true);
   list(item.types, 'case.types');
@@ -203,7 +207,9 @@ export function importPlan(state, plan) {
   require(!old || old.version === plan.version, 'Plan identity cannot change version; create another plan');
   require(!old || plan.revision > old.revision, 'Stale/conflicting plan revision');
   return change(state, next => {
-    next.plans = next.plans.filter(item => item.id !== plan.id); next.plans.push(copy(plan));
+    // Match archive merging so a source write preserves the order of other plans.
+    if (old) next.plans[state.plans.indexOf(old)] = copy(plan);
+    else next.plans.push(copy(plan));
   });
 }
 export function editCase(state, planId, item) {
