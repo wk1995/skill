@@ -68,6 +68,119 @@ class ProjectConfigTest(unittest.TestCase):
         self.git(self.main, "worktree", "add", "-qb", name, "--", str(self.target))
         return name
 
+    def client_plan(self, client, expected=0):
+        return json.loads(self.command("plan", self.root, "--client", client, expected=expected).stdout)
+
+    def test_client_views_share_one_layout_and_preserve_explicit_primary(self):
+        self.add_branch()
+        other = self.repo("backend")
+        service = self.root / "report service"
+        self.git(other, "worktree", "add", "-qb", "health", "--", str(service))
+        self.command("capture", self.root, "--project", "眼镜健康", "--primary", service.name,
+                     "--worktree", "sources/mobile", "--worktree", service.name)
+        before = self.config.read_bytes()
+        self.assertNotIn("client_plan", json.loads(self.command("plan", self.root).stdout))
+        folders = [str(self.target), str(service)]
+        registered = [str(self.root), *folders]
+        for client, target in (
+            ("codex", {"project_name": "眼镜健康", "source_folders": registered,
+                       "primary_folder": str(service)}),
+            ("orca", {"workspace_name": "眼镜健康", "folder_root": str(self.root),
+                      "attached_worktrees": folders, "layout_primary": str(service)}),
+            ("workbuddy", {"group_name": "眼镜健康", "linked_folders": registered,
+                           "primary_folder": str(service)}),
+        ):
+            with self.subTest(client=client):
+                expected = {**target, "client": client, "requires_git_recovery": False}
+                self.assertEqual(self.client_plan(client)["client_plan"], expected)
+                self.assertEqual(self.client_plan(client)["client_plan"], expected)
+        self.git(other, "worktree", "remove", "--", str(service))
+        for client in ("codex", "orca", "workbuddy"):
+            self.assertTrue(self.client_plan(client)["client_plan"]["requires_git_recovery"])
+            self.assertFalse(service.exists())
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_client_plans_do_not_trust_saved_registration_or_emit_after_conflict(self):
+        self.add_branch()
+        self.capture(self.target)
+        config = json.loads(self.config.read_text())
+        config["client_plan"] = {"client": "workbuddy", "linked_folders": [str(self.main)]}
+        self.config.write_text(json.dumps(config))
+        self.assertEqual(self.client_plan("workbuddy")["client_plan"]["linked_folders"],
+                         [str(self.root), str(self.target)])
+        shutil.rmtree(self.target)
+        for client in ("codex", "orca", "workbuddy"):
+            self.assertNotIn("client_plan", self.client_plan(client, expected=2))
+        self.git(self.main, "worktree", "remove", "--", str(self.target))
+        self.target.mkdir()
+        for client in ("codex", "orca", "workbuddy"):
+            self.assertNotIn("client_plan", self.client_plan(client, expected=2))
+
+    def test_root_is_a_client_folder_only_and_worktrees_cannot_nest(self):
+        self.add_branch()
+        self.capture(self.target)
+        config = json.loads(self.config.read_text())
+        for client in ("codex", "orca", "workbuddy"):
+            plan = self.client_plan(client)
+            self.assertEqual(plan["worktrees"][0]["action"], "reuse")
+            self.assertEqual(len(plan["worktrees"]), 1)
+            self.assertEqual(plan["primary_worktree"], "sources/mobile")
+            target = plan["client_plan"]
+            if client == "orca":
+                self.assertEqual(target["folder_root"], str(self.root))
+                self.assertEqual(target["attached_worktrees"], [str(self.target)])
+            else:
+                key = "source_folders" if client == "codex" else "linked_folders"
+                self.assertEqual(target[key], [str(self.root), str(self.target)])
+                self.assertEqual(target["primary_folder"], str(self.target))
+        for path in (".", "sources", "sources/mobile/nested", "SOURCES/Mobile"):
+            bad_entry = {**config["worktrees"][0], "path": path, "branch": None}
+            self.config.write_text(json.dumps({**config, "worktrees": [*config["worktrees"], bad_entry]}))
+            for client in ("codex", "orca", "workbuddy"):
+                with self.subTest(client=client, path=path):
+                    result = self.command("plan", self.root, "--client", client, expected=2)
+                    self.assertFalse(result.stdout)
+                    self.assertRegex(result.stderr, "Invalid project-relative path|Overlapping project worktree")
+
+    def test_workbuddy_alias_keeps_original_project_name(self):
+        self.add_branch()
+        self.command("capture", self.root, "--project", "Mobile/Health",
+                     "--primary", "sources/mobile", "--worktree", "sources/mobile")
+        original = self.config.read_bytes()
+        args = ("plan", self.root, "--client", "workbuddy", "--group-name")
+        for value in ("", "  ", "Mobile:Health"):
+            self.command(*args, value, expected=2)
+        for other in ((), ("--client", "orca"), ("--client", "codex")):
+            self.command("plan", self.root, *other, "--group-name", "健康", expected=2)
+        result = json.loads(self.command(*args, "健康").stdout)
+        self.assertEqual(result["client_plan"]["group_name"], "健康")
+        self.assertEqual(result["project_name"], "Mobile/Health")
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_workbuddy_limits_are_target_specific(self):
+        self.add_branch()
+        self.capture(self.target)
+        config = json.loads(self.config.read_text())
+        for name in ("a" * 256, "a/b", "a\\b", "a:b", 'a"b', "a|b", "a?b", "a*b", "a<b", "a>b"):
+            with self.subTest(name=name):
+                config["project_name"] = name
+                self.config.write_text(json.dumps(config))
+                failure = self.command("plan", self.root, "--client", "workbuddy", expected=2)
+                self.assertIn("Invalid WorkBuddy group name", failure.stderr)
+        config["project_name"] = "a" * 255
+        for i in range(1, 16):
+            config["worktrees"].append({**config["worktrees"][0], "path": f"repo{i}", "branch": None})
+        self.config.write_text(json.dumps(config))
+        failure = self.command("plan", self.root, "--client", "workbuddy", expected=2)
+        self.assertIn("16 folders", failure.stderr)
+        self.assertEqual(len(self.client_plan("orca")["client_plan"]["attached_worktrees"]), 16)
+        self.assertEqual(len(self.client_plan("codex")["client_plan"]["source_folders"]), 17)
+        config["worktrees"].pop()
+        self.config.write_text(json.dumps(config))
+        folders = self.client_plan("workbuddy")["client_plan"]["linked_folders"]
+        self.assertEqual(len(folders), 16)
+        self.assertEqual(folders.count(str(self.root)), 1)
+
     def test_recovers_multi_repo_branches_and_detached_commit(self):
         branch = self.add_branch()
         second = self.repo("service main")

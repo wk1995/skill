@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Register case-insensitive local repository aliases with optional base branches. Resolve linked worktrees to their main checkouts and revalidate repository paths and starting commits before creation. The registry is independent of the saved parent and existing snapshots.
+- For new requirements, prefer an eligible empty working directory over the saved parent. Explicit paths still win. Existing requirements keep their verified root. To force the previous location, specify the default parent and folder name.
+- Register the dedicated requirement root alongside every linked worktree in Codex, Orca and WorkBuddy. Existing worktree-only registrations can add the missing root in place. Preserve the primary worktree and the Git-only snapshot format.
+- Add `plan --client codex` and count the root toward WorkBuddy's 16-folder limit, allowing up to 15 worktrees per requirement group.
+- Add Orca folder workspaces and WorkBuddy groups as local registration targets across agent builds. Reuse verified worktrees across clients, preserve shared paths and verify each client independently.
+- Add optional read-only `plan --client orca` and `plan --client workbuddy` views, including WorkBuddy group name and folder count checks. Use `--group-name` for a WorkBuddy alias without editing the snapshot. Existing snapshots and the default Git workflow require no migration.
 - Save and refresh a machine-local Git layout in each requirement project root. Record the primary source, linked worktree paths, main checkouts, branches, commits, upstream refs, and initialized submodules.
 - Recover missing worktrees and client source folders using a read-only preflight of the full saved layout, with safe handling of existing branches, detached commits, and stale registrations. Existing projects can capture a layout once their complete source set is verified.
 

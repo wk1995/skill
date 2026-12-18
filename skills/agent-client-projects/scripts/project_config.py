@@ -302,9 +302,32 @@ def recovery_entry(root, source, repositories):
     return {"action": action, "recovery_commit": commit}
 
 
-def plan(root):
+def client_plan(root, config, client, group_name):
+    """Describe the intended local registration without reading or changing a client."""
+    primary = str(root / config["primary_worktree"])
+    worktrees = [str(root / source["path"]) for source in config["worktrees"]]
+    folders = [str(root), *worktrees]
+    if client == "codex":
+        return {"client": client, "project_name": config["project_name"],
+                "source_folders": folders, "primary_folder": primary}
+    if client == "workbuddy":
+        name = config["project_name"] if group_name is None else group_name
+        require(len(folders) <= 16, "A WorkBuddy group can link at most 16 folders (the requirement root and up to 15 worktrees)")
+        require(name.strip() and len(name) <= 255 and not re.search(r'[\\/:*?"<>|]', name),
+                "Invalid WorkBuddy group name (nonblank, max 255 characters, no reserved characters)")
+        return {"client": client, "group_name": name, "linked_folders": folders, "primary_folder": primary}
+    require(client == "orca", f"Unsupported client: {client}")
+    return {
+        "client": client, "workspace_name": config["project_name"], "folder_root": str(root),
+        "attached_worktrees": worktrees, "layout_primary": primary,
+    }
+
+
+def plan(root, client=None, group_name=None):
+    require(group_name is None or client == "workbuddy", "--group-name requires --client workbuddy")
     _, config = read_config(root)
     require(config is not None, f"Missing project config: {root / CONFIG_NAME}")
+    target = client_plan(root, config, client, group_name) if client else None
     repositories = {}
     for source in config["worktrees"]:
         main = Path(source["main_worktree"])
@@ -317,8 +340,14 @@ def plan(root):
         except (OSError, RuntimeError, ValueError) as error:
             decision = {"action": "blocked", "reason": str(error)}
         results.append({**source, **decision})
-    print(json.dumps({**config, "worktrees": results}, ensure_ascii=False, indent=2))
-    return 2 if any(item["action"] in {"blocked", "stale_registration"} for item in results) else 0
+    report = {**config, "worktrees": results}
+    report.pop("client_plan", None)
+    blocked = any(item["action"] in {"blocked", "stale_registration"} for item in results)
+    if target and not blocked:
+        target["requires_git_recovery"] = any(item["action"] != "reuse" for item in results)
+        report["client_plan"] = target
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 2 if blocked else 0
 
 
 def main():
@@ -332,13 +361,16 @@ def main():
     snapshot.add_argument("--replace-layout", action="store_true", help="replace a verified, intentionally changed source layout")
     inspect = commands.add_parser("plan", help="check all sources without changing Git or client settings")
     inspect.add_argument("root")
+    inspect.add_argument("--client", choices=("codex", "orca", "workbuddy"),
+                         help="preview the requirement root and worktrees for a local client")
+    inspect.add_argument("--group-name", help="preview a different WorkBuddy group name without renaming the project")
     args = parser.parse_args()
     try:
         raw_root = Path(args.root).expanduser()
         directory_chain(raw_root, present=True)
         root = directory_path(str(raw_root), "The requirement root")
         if args.command == "plan":
-            return plan(root)
+            return plan(root, args.client, args.group_name)
         capture(root, args)
         return 0
     except (OSError, RuntimeError, ValueError) as error:
