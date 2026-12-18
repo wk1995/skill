@@ -10,7 +10,7 @@ with read-only API calls:
 - `GET /repos/{owner}/{repo}/rulesets`
 - `GET /repos/{owner}/{repo}/branches/{default}/protection`
 
-A `403` such as `Upgrade to GitHub Pro or make this repository public` means
+First rule out missing permissions and rate limits. A plan-specific `403` such as `Upgrade to GitHub Pro or make this repository public` means
 the repository plan cannot expose Rulesets or branch protection. Do not pretend
 protection was inspected. Choose one explicit exit and record it in the train
 configuration and attempt ledger:
@@ -37,8 +37,10 @@ retrigger another. When an App is used:
   `RELEASE_BOT_PRIVATE_KEY`) or document replacements.
 - Derive the automation login from `steps.app.outputs.app-slug`; never hand-fill
   a bot name.
-- Remember the side effect: branches/PRs/tags pushed with an App token trigger
-  ordinary workflows; those pushed with `GITHUB_TOKEN` do not.
+- Match the workflow triggers and filters. App events can start workflows.
+  With `GITHUB_TOKEN`, PR opened, synchronized or reopened events can need
+  manual approval. Use explicit dispatch for unattended continuation.
+  See [GitHub workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
 
 ## GITHUB_TOKEN and explicit handoff
 

@@ -31,12 +31,15 @@ jobs:
         run: |
           python3 - <<'PY'
           import subprocess, tempfile
-          payload = b"name with space\r\n"
+          payload = "文件 name with space\r\n".encode("utf-8")
           result = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=payload, capture_output=True)
           assert result.returncode == 0, result.stderr
           oid = result.stdout.decode().strip()
           content = subprocess.run(["git", "cat-file", "blob", oid], capture_output=True, check=True).stdout
           assert content == payload
+          tree = subprocess.run(["git", "mktree"], input=b"100644 blob " + oid.encode() + b"\tattempt.json\n",
+                                capture_output=True, check=True).stdout.strip().decode()
+          assert subprocess.check_output(["git", "ls-tree", "-z", "--name-only", tree]) == b"attempt.json\x00"
           PY
       - name: Full test discovery
         shell: bash

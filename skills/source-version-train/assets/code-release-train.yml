@@ -3,7 +3,7 @@ repository:
   default_branch: TODO # Resolve from repository metadata; never assume main or master.
   # Optional for cross-workflow handoff. A workflow's GITHUB_TOKEN may perform
   # branches, PRs, merges, and tags inside the same run, but its push/PR/tag
-  # events do not start another ordinary workflow. Use an explicit
+  # events cannot guarantee unattended chaining. Use an explicit
   # workflow_dispatch for the next stage, or configure this App for automatic
   # chaining. Minimum App permissions: Contents, Pull requests, Actions write;
   # Checks, Administration read. Store secrets outside the repository when

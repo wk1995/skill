@@ -5,6 +5,9 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT" <<'PY'
 import importlib.util
+import subprocess
+import tempfile
+import os
 import json
 import sys
 from argparse import Namespace
@@ -56,6 +59,44 @@ assert not inventory.template_matches("integration_{version}", "dev_1.4.0")
 assert inventory.parse_requirement_prefixes("feat/, fix/") == ("feat/", "fix/")
 assert inventory.parse_required_checks("test, lint") == ("test", "lint")
 
+def reject(call):
+    try:
+        call()
+    except RuntimeError:
+        return
+    raise AssertionError("invalid input accepted")
+
+
+for template in ("x//{version}", "x/{version}.lock", ".hidden/{version}", "x/{version}."):
+    reject(lambda: inventory.validate_template(template))
+with tempfile.TemporaryDirectory() as tmp:
+    config_file = Path(tmp) / "config.yml"
+    for invalid in ("code_gates:\n  required_checks:\n    - test",
+                    "branches:\n  integration_template: A\n  integration_template: dev_{version}",
+                    "code_gates: []", "code_gates:\n  required_checks: [bad"):
+        config_file.write_text(invalid)
+        reject(lambda: inventory.resolve_options(Namespace(config=config_file)))
+    def cli(name, *args, **kw):
+        return subprocess.run([sys.executable, str(scripts / (name + ".py")), *args],
+                              capture_output=True, text=True, **kw)
+    cmd = ("candidate-ref", "--version", "1.2.3", "--template",
+           "refs/release-candidates/{version}/{attempt}", "--attempt")
+    result = cli("release_safety", *cmd, "1")
+    assert result.returncode == 0 and result.stdout.strip() == "refs/release-candidates/1.2.3/1", result
+    for attempt in ("../1", "a/b", "x.lock", "", "a:b"):
+        assert cli("release_safety", *cmd, attempt).returncode == 2
+    env = dict(os.environ, PATH=tmp)
+    result = cli("release_safety", "doctor", env=env)
+    assert result.returncode == 2 and not json.loads(result.stdout)["ok"]
+    for name, args in (("code_release_train", ["inventory"]), ("release_safety",
+                       ["verify-finalization", "--default", "main", "--tag", "v1.0.0",
+                        "--candidate", "a"*40, "--baseline", "b"*40])):
+        result = cli(name, *args, env=env)
+        assert result.returncode == 2 and "Traceback" not in result.stderr
+    for name in ("initialize", "reuse", "tag"):
+        assert cli("code_release_train", name, "--version", "1.2.3",
+                   "--publish-template", "dev_{version}").returncode == 2
+
 # Default template behavior is unchanged; custom templates route correctly.
 pr = {
     "state": "OPEN", "isDraft": False, "baseRefName": "dev_1.4.0",
@@ -69,7 +110,8 @@ pr = dict(pr, baseRefName="integration_1.4.0")
 assert inventory.inspect("acme/demo", "feature/a").state == "misrouted"
 assert inventory.inspect("acme/demo", "feature/a", "integration_{version}", "1.4.0").state == "ready"
 pr = dict(pr, state="MERGED")
-assert inventory.inspect("acme/demo", "feature/a").state == "integrated"
+assert inventory.inspect("acme/demo", "feature/a", "integration_{version}").state == "integrated"
+assert inventory.inspect("acme/demo", "feature/a").state == "misrouted"
 contract = (root / "skills/source-version-train/references/code-train-contract.md").read_text()
 assert "`integrated`" in contract and "| `merged` |" not in contract
 
@@ -163,7 +205,7 @@ record = {
     "default_baseline": "b" * 40, "adjustment_inputs": {}, "candidate_sha": "c" * 40,
     "build_input_digest": "d" * 64,
     "packages": [{"name": "app.deb", "sha256": "e" * 64, "location": "artifact://1"}],
-    "destinations": [{"name": "artifacts", "status": "success"}],
+    "destinations": [{"name": "artifacts", "status": "success", "receipt": "verified://1"}],
     "recoverable_objects": ["bundle://candidate"],
 }
 assert safety.validate_record(record) == []
@@ -171,6 +213,14 @@ bad = dict(record, version="1.01.0", destinations=[{"name": "artifacts", "status
 problems = safety.validate_record(bad)
 assert any("version" in problem for problem in problems)
 assert any("uncertain" in problem for problem in problems)
+
+for update in ({"schema_version": True}, {"publication": {"ref": "x", "sha": "x"}},
+               {"build_input_digest": "x"}, {"packages": [dict(record["packages"][0], sha256="bad")]},
+               {"destinations": [{"name": "x", "status": "success"}]}, {"recoverable_objects": [""]}):
+    assert safety.validate_record(dict(record, **update)), update
+for field in ("rulesets_status", "protection_status", "jobs", "default_merge_methods", "pull_requests"):
+    assert not safety.evaluate_doctor({k:v for k,v in clean_probe.items() if k!=field})["ok"], field
+assert not safety.evaluate_doctor(dict(clean_probe, identity="unknown"))["ok"]
 
 print("PASS: source-version-train inventory/config/doctor/record contracts")
 PY
@@ -301,7 +351,13 @@ def cleanup_scenarios():
         candidate = commit_in(remote, tree, "candidate", base)
         dev = commit_in(remote, tree, "dev", base)
         publication = commit_in(remote, tree, "publication", dev)
-        finalization = commit_in(remote, tree, "finalization", candidate)
+        finalization = candidate
+        config = safety.load_config(root / "skills/source-version-train/assets/code-release-train.yml")
+        config["repository"]["default_branch"] = "trunk"
+        options = dict(version="1.4.0", attempt="1", default_branch="trunk", baseline_sha=base, config=config)
+        run("git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/trunk")
+        run("git", "-C", str(remote), "update-ref", "refs/heads/trunk", base)
+        run("git", "-C", str(remote), "tag", "v1.4.0", candidate)
         refs = {
             "refs/heads/publish_1.4.0": publication,
             "refs/heads/dev_1.4.0": dev,
@@ -310,24 +366,116 @@ def cleanup_scenarios():
         }
         for ref, sha in refs.items():
             run("git", "-C", str(remote), "update-ref", ref, sha)
+        # A fresh runner can recover before any candidate push. No destination is contacted.
+        import hashlib
+        bundle = tmp / "checkpoint.bundle"
+        hidden = "refs/release-candidates/1.4.0/1"
+        run("git", "-C", str(remote), "bundle", "create", str(bundle), hidden)
+        runner = tmp / "runner"
+        run("git", "init", "-q", str(runner))
+        payload = b"test package"
+        checkpoint = dict(schema_version=1, repository="acme/demo", version="1.4.0",
+            candidate_sha=candidate, candidate_ref=hidden, default_baseline=base,
+            publication={"ref":"refs/heads/publish_1.4.0", "sha":publication},
+            adjustment_inputs={}, build_input_digest="a" * 64, recoverable_objects=[str(bundle)],
+            packages=[dict(name="app.zip", location="artifact://1", sha256=hashlib.sha256(payload).hexdigest())],
+            destinations=[dict(name="archive", status="success", receipt="verified://1")])
+        def recover(**changes):
+            return safety.recover_candidate(dict(checkpoint, **changes), "acme/demo", "1.4.0", bundle, tmp, cwd=runner)
+        for changes in ({}, {"candidate_sha": dev}, {"candidate_ref": "refs/heads/trunk"},
+                        {"destinations": [dict(name="archive", status="uncertain", receipt="id")]},
+                        {"packages": [dict(checkpoint["packages"][0], name="../app.zip")]},
+                        {"packages": [dict(checkpoint["packages"][0], sha256="0"*64)]}):
+            try:
+                recover(**changes)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(changes)
+            assert not run("git", "-C", str(runner), "for-each-ref")
+            (tmp / "app.zip").write_bytes(payload)
+        for _ in range(2):
+            assert recover()["skip_destinations"] == ["archive"]
+            assert run("git", "-C", str(runner), "rev-parse", hidden) == candidate
+        def refused(**changes):
+            params = dict(expected_refs={"refs/heads/dev_1.4.0": dev},
+                          integration_ref="refs/heads/dev_1.4.0",
+                          publication_ref="refs/heads/publish_1.4.0", publication_sha=publication,
+                          candidate_ref="refs/release-candidates/1.4.0/1", candidate_sha=candidate,
+                          cwd=local, **options)
+            params.update(changes)
+            before = run("git", "-C", str(remote), "show-ref")
+            try:
+                safety.cleanup_branches("origin", **params)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(changes)
+            assert run("git", "-C", str(remote), "show-ref") == before
+        refused()
+        run("git", "-C", str(remote), "update-ref", "refs/heads/trunk", candidate)
+        refused(expected_refs={"refs/heads/trunk": candidate})
+        refused(integration_ref=None)
+        refused(default_branch="dev_1.4.0")
+        refused(candidate_ref="refs/tags/v1.4.0")
+        refused(baseline_sha=dev)
+        refused(source_only=True)
+        refused(finalization_ref="refs/heads/finalize_1.4.0", finalization_sha=dev)
+        refused(config=dict(config, branches={"delete_candidate_after_verified_finalization": False}))
+        refused(config=dict(config, branches={}))
+        refused(config=dict(config, source_release={}))
+        run("git", "-C", str(local), "remote", "set-url", "--push", "origin", str(tmp / "other"))
+        refused()
+        run("git", "-C", str(local), "config", "--unset", "remote.origin.pushurl")
+        # A push can delete unrelated local refs through the fetch mapping.
+        run("git", "-C", str(local), "config", "--replace-all", "remote.origin.fetch",
+            "+refs/heads/dev_1.4.0:refs/heads/local-only")
+        refused()
+        run("git", "-C", str(local), "config", "--replace-all", "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*")
+        run("git", "-C", str(local), "config", "remote.origin.mirror", "true")
+        refused()
+        run("git", "-C", str(local), "config", "--unset", "remote.origin.mirror")
+        # Race after inspection. The lease on the dev branch must protect the whole transaction.
+        original = safety.git_bytes
+        def race(args, **kwargs):
+            if args[0] == "push":
+                run("git", "-C", str(remote), "update-ref", "refs/heads/dev_1.4.0", publication)
+            return original(args, **kwargs)
+        safety.git_bytes = race
+        try:
+            safety.cleanup_branches("origin", expected_refs={"refs/heads/dev_1.4.0": dev},
+                publication_ref="refs/heads/publish_1.4.0", publication_sha=publication,
+                candidate_ref="refs/release-candidates/1.4.0/1", candidate_sha=candidate,
+                integration_ref="refs/heads/dev_1.4.0", cwd=local, **options)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("concurrent change not detected")
+        finally:
+            safety.git_bytes = original
+        for ref, sha in refs.items():
+            actual = run("git", "-C", str(remote), "rev-parse", ref)
+            assert actual == (publication if ref.endswith("/dev_1.4.0") else sha)
+        run("git", "-C", str(remote), "update-ref", "refs/heads/dev_1.4.0", dev)
         result = safety.cleanup_branches(
             "origin",
             expected_refs={"refs/heads/dev_1.4.0": dev},
             publication_ref="refs/heads/publish_1.4.0", publication_sha=publication,
             candidate_ref="refs/release-candidates/1.4.0/1", candidate_sha=candidate,
             finalization_ref="refs/heads/finalize_1.4.0", finalization_sha=finalization,
-            integration_ref="refs/heads/dev_1.4.0", cwd=local,
+            integration_ref="refs/heads/dev_1.4.0", cwd=local, **options,
         )
         assert set(result["deleted"]) == {"refs/heads/dev_1.4.0", "refs/release-candidates/1.4.0/1", "refs/heads/finalize_1.4.0"}
         remaining = run("git", "-C", str(remote), "for-each-ref", "--format=%(refname)").splitlines()
-        assert remaining == ["refs/heads/publish_1.4.0"], remaining
+        assert remaining == ["refs/heads/publish_1.4.0", "refs/heads/trunk", "refs/tags/v1.4.0"], remaining
         retry = safety.cleanup_branches(
             "origin",
             expected_refs={"refs/heads/dev_1.4.0": dev},
             publication_ref="refs/heads/publish_1.4.0", publication_sha=publication,
             candidate_ref="refs/release-candidates/1.4.0/1", candidate_sha=candidate,
             finalization_ref="refs/heads/finalize_1.4.0", finalization_sha=finalization,
-            integration_ref="refs/heads/dev_1.4.0", cwd=local,
+            integration_ref="refs/heads/dev_1.4.0", cwd=local, **options,
         )
         assert retry["deleted"] == [] and len(retry["already_deleted"]) == 3, retry
 
@@ -341,7 +489,7 @@ def cleanup_scenarios():
                 "origin", expected_refs={"refs/heads/dev_1.4.0": dev},
                 publication_ref="refs/heads/publish_1.4.0", publication_sha=publication,
                 candidate_ref="refs/release-candidates/1.4.0/1", candidate_sha=candidate,
-                integration_ref="refs/heads/dev_1.4.0", cwd=local,
+                integration_ref="refs/heads/dev_1.4.0", cwd=local, **options,
             )
         except RuntimeError:
             pass
@@ -353,12 +501,21 @@ def cleanup_scenarios():
             safety.cleanup_branches(
                 "origin", expected_refs={"refs/heads/publish_1.4.0": publication},
                 publication_ref="refs/heads/publish_1.4.0", publication_sha=publication,
-                candidate_ref="refs/release-candidates/1.4.0/1", candidate_sha=candidate, cwd=local,
+                candidate_ref="refs/release-candidates/1.4.0/1", candidate_sha=candidate, cwd=local, **options,
             )
         except RuntimeError:
             pass
         else:
             raise AssertionError("cleanup accepted visible publication deletion")
+        run("git", "-C", str(remote), "update-ref", "refs/heads/dev_1.4.0", dev)
+        run("git", "-C", str(remote), "tag", "-d", "v1.4.0")
+        refused()
+        assert safety.cleanup_branches(
+            "origin", expected_refs={"refs/heads/dev_1.4.0": dev},
+            publication_ref="refs/heads/publish_1.4.0", publication_sha=publication,
+            candidate_ref="refs/release-candidates/1.4.0/1", candidate_sha=candidate,
+            integration_ref="refs/heads/dev_1.4.0", source_only=True, cwd=local, **options,
+        )["deleted"] == ["refs/heads/dev_1.4.0", "refs/release-candidates/1.4.0/1"]
     print("PASS: atomic cleanup preserves drifted refs and is retry-safe")
 
 

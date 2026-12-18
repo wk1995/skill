@@ -4,13 +4,13 @@ All notable changes to this Skill are documented here.
 
 ## [Unreleased]
 
-## [4.0.0] - 2026-12-15
+## [4.0.0] - 2026-12-18
 
 - Change-Type: breaking
-- Summary: Add configurable inventory templates/prefixes and required checks, explicit candidate cleanup switches, non-branch hidden candidate refs, capability-probe bootstrap guidance, fast-forward finalization, GITHUB_TOKEN handoff limits, Linux/extensible artifact declarations, shared build handoff and attempt-record schemas, and read-only verifier/cleanup/doctor helpers.
+- Summary: Add configurable inventory templates/prefixes and required checks, explicit candidate cleanup switches, non-branch hidden candidate refs, capability-probe bootstrap guidance, fast-forward finalization, GITHUB_TOKEN handoff limits, Linux/extensible artifact declarations, shared build handoff and attempt-record schemas, and read-only verification and diagnostics, local bundle recovery, and conditional remote cleanup.
 - Compatibility: Canonical `major.minor.patch` versions, read-only inventory defaults (`dev_{version}`, `feature/`, `bugfix/`), contract states, finalization verification, and packaging/publish interface boundaries remain supported. Inventory now reports `integrated` instead of the undocumented `merged` state. New optional CLI flags and helpers preserve default behavior.
 - Breaking-Change: `delete_release_candidate_after_attempt` is removed and replaced by `delete_untagged_failed_candidate` and `delete_candidate_after_verified_finalization`; the hidden release candidate now lives under `refs/release-candidates/` instead of a branch name under `refs/heads/`. Existing project configs copying the old template key or pushing candidates to `refs/heads/` must update.
-- Migration: Rename the old deletion key to the two conditional switches, set `release_candidate_template` to `refs/release-candidates/{version}/{attempt}`, move any live candidate refs, and configure `enforcement`, `build_counter`, `build_handoff`, and `declared_artifacts` as needed. Repositories without a build counter keep `build_counter.enabled: false`.
+- Migration: Consume `integrated` instead of `merged`, retain verifiable per-file receipts and a candidate bundle, and supply the recorded baseline and train IDs to the cleanup helper. Rename the old deletion key to the two conditional switches, set `release_candidate_template` to `refs/release-candidates/{version}/{attempt}`, move any live candidate refs, and configure `enforcement`, `build_counter`, `build_handoff`, and `declared_artifacts` as needed. Repositories without a build counter keep `build_counter.enabled: false`.
 
 ### Inventory and configuration
 
@@ -26,7 +26,7 @@ All notable changes to this Skill are documented here.
 ### Verification and cleanup helpers
 
 - Add `scripts/release_safety.py` with read-only finalization verification (fresh fetch, peeled tag, ancestor, legal merge tree), atomic compare-and-swap cleanup, attempt-record validation, hidden candidate ref resolution, and read-only doctor checks.
-- Add Linux/Windows contract tests for template/status mapping, cleanup switch safety, forged-merge rejection, safe cleanup, record validation, doctor blockers, and byte-preserving Git plumbing.
+- Add a Linux/Windows example and disposable Git contract tests for template/status mapping, cleanup switch safety, forged-merge rejection, safe cleanup, record validation, doctor blockers, and byte-preserving Git plumbing.
 
 ## [3.0.1] - 2026-12-14
 

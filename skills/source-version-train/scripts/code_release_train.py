@@ -66,6 +66,16 @@ def resolve_repo(explicit: str | None) -> str:
     return run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
 
 
+def check_ref(name: str) -> str:
+    """Check full branch/tag names, including each path component."""
+    if (not isinstance(name, str) or name.startswith("-") or name.endswith(".")
+            or any(token in name for token in ("..", "@{"))
+            or any(ord(c) <= 32 or ord(c) == 127 or c in "~^:?*[\\" for c in name)
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in name.split("/"))):
+        raise RuntimeError(f"invalid Git ref name: {name!r}")
+    return name
+
+
 def validate_template(template: str, label: str = "template") -> str:
     """Accept only a template whose sole placeholder is `{version}`."""
     if not isinstance(template, str) or not template:
@@ -75,17 +85,14 @@ def validate_template(template: str, label: str = "template") -> str:
         raise RuntimeError(f"{label} may only use the {{version}} placeholder; got {template!r}")
     if template.count("{") != 1 or template.count("}") != 1:
         raise RuntimeError(f"{label} has an invalid placeholder; got {template!r}")
-    if any(character in template for character in " \t\r\n~^:?*[\\") or ".." in template:
-        raise RuntimeError(f"{label} is not a valid Git ref template: {template!r}")
-    if template.startswith("/") or template.endswith("/") or template.startswith("-"):
-        raise RuntimeError(f"{label} is not a valid Git ref template: {template!r}")
+    check_ref(template.replace("{version}", "1.0.0"))
     return template
 
 
 def render_template(template: str, version: str, label: str = "template") -> str:
     validate_template(template, label)
     require_numeric_version(version)
-    return template.replace("{version}", version)
+    return check_ref(template.replace("{version}", version))
 
 
 def template_matches(template: str, target: str, label: str = "template") -> bool:
@@ -107,11 +114,14 @@ def parse_requirement_prefixes(value: str | Sequence[str] | None) -> tuple[str, 
     if isinstance(value, str):
         raw = [item.strip() for item in value.split(",")]
     else:
-        raw = [str(item).strip() for item in value]
+        if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) and item.strip() for item in value):
+            raise RuntimeError("expected a list of nonempty strings")
+        raw = [item.strip() for item in value]
     prefixes = tuple(item for item in raw if item)
     if not prefixes:
         raise RuntimeError("requirement prefixes must not be empty")
     for prefix in prefixes:
+        check_ref(prefix + "example")
         if any(character in prefix for character in " \t\r\n~^:?*[\\") or ".." in prefix:
             raise RuntimeError(f"invalid requirement prefix: {prefix!r}")
         if prefix.startswith("/") or prefix.startswith("-"):
@@ -125,7 +135,9 @@ def parse_required_checks(value: str | Sequence[str] | None) -> tuple[str, ...] 
     if isinstance(value, str):
         raw = [item.strip() for item in value.split(",")]
     else:
-        raw = [str(item).strip() for item in value]
+        if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) and item.strip() for item in value):
+            raise RuntimeError("expected a list of nonempty strings")
+        raw = [item.strip() for item in value]
     checks = tuple(item for item in raw if item)
     return checks or None
 
@@ -146,13 +158,19 @@ def load_config(path: str | Path) -> dict[str, Any]:
             continue
         indent = len(line) - len(line.lstrip(" "))
         key, separator, raw_value = line.strip().partition(":")
-        if not separator:
-            continue
+        if not separator or not re.fullmatch(r"[a-zA-Z0-9_-]+", key) or "\t" in line:
+            raise RuntimeError(f"unsupported configuration line: {line!r}")
         key = key.strip()
         value = raw_value.strip()
         while stack and indent <= stack[-1][0]:
             stack.pop()
+        if indent != (0 if len(stack) == 1 else stack[-1][0] + 2):
+            raise RuntimeError(f"unsupported indentation for {key}")
         parent = stack[-1][1]
+        if key in parent:
+            raise RuntimeError(f"duplicate configuration key: {key}")
+        if value.startswith(("[", "{", "'", '"')) and not value.endswith({"[": "]", "{": "}", "'": "'", '"': '"'}[value[0]]):
+            raise RuntimeError(f"unterminated value for {key}")
         if not value:
             child: dict[str, Any] = {}
             parent[key] = child
@@ -171,6 +189,9 @@ def load_config(path: str | Path) -> dict[str, Any]:
             parent[key] = value[1:-1]
         else:
             parent[key] = value
+    for name in ("repository", "branches", "code_gates", "source_release", "enforcement"):
+        if not isinstance(config.get(name, {}), dict):
+            raise RuntimeError(f"{name} must be a mapping")
     return config
 
 
@@ -220,7 +241,22 @@ def resolve_options(args: argparse.Namespace) -> dict[str, Any]:
         )
     if getattr(args, "required_checks", None) is not None:
         options["required_checks"] = parse_required_checks(args.required_checks)
+    if len({options[key] for key in ("publish_template", "integration_template", "finalization_template")}) != 3:
+        raise RuntimeError("train branch templates must be distinct")
+    if getattr(args, "version", None):
+        train_refs(options, args.version)
     return options
+
+
+def train_refs(branches: dict[str, Any], version: str) -> dict[str, str]:
+    options = config_branch_options({"branches": branches})
+    refs = {name: "refs/heads/" + render_template(options.get(name + "_template", default), version)
+            for name, default in (("integration", DEFAULT_INTEGRATION_TEMPLATE),
+                                  ("publish", DEFAULT_PUBLISH_TEMPLATE),
+                                  ("finalization", DEFAULT_FINALIZATION_TEMPLATE))}
+    if len({ref.casefold() for ref in refs.values()}) != len(refs):
+        raise RuntimeError("train branches must be distinct")
+    return refs
 
 
 def list_branches(repo: str, requirement_prefixes: Sequence[str] = DEFAULT_REQUIREMENT_PREFIXES) -> list[str]:
@@ -299,9 +335,12 @@ def checks_state(
 
 
 def find_pr(repo: str, branch: str) -> dict[str, Any] | None:
-    fields = "number,title,state,isDraft,baseRefName,reviewDecision,statusCheckRollup,url"
+    fields = "number,title,state,isCrossRepository,isDraft,baseRefName,reviewDecision,statusCheckRollup,url"
     prs = gh_json("pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--limit", "100", "--json", fields)
+    prs = [pr for pr in prs if not pr["isCrossRepository"]]
     open_prs = [pr for pr in prs if pr.get("state") == "OPEN"]
+    if len(open_prs) > 1:
+        raise RuntimeError(f"ambiguous open PRs for {branch}")
     return open_prs[0] if open_prs else (prs[0] if prs else None)
 
 
@@ -325,9 +364,7 @@ def inspect(
     pr = find_pr(repo, branch)
     if not pr:
         return BranchStatus(branch, "development", "-", "-", "-", "")
-    if pr.get("state") == "MERGED":
-        return BranchStatus(branch, "integrated", str(pr.get("baseRefName", "-")), "-", "-", str(pr.get("url", "")))
-    if pr.get("state") != "OPEN":
+    if pr.get("state") not in {"OPEN", "MERGED"}:
         return BranchStatus(branch, "development", "-", "-", "-", "")
     review = str(pr.get("reviewDecision") or "PENDING").upper()
     checks = checks_state(pr.get("statusCheckRollup"), required_checks)
@@ -336,12 +373,11 @@ def inspect(
         expected_target = render_template(integration_template, version, "integration_template")
         target_matches = target == expected_target
     else:
-        expected_target = render_template(
-            integration_template, "1.0.0", "integration_template"
-        ) if "{version}" in integration_template else integration_template
         target_matches = template_matches(integration_template, target, "integration_template")
     if not target_matches:
         return BranchStatus(branch, "misrouted", target, review, checks, str(pr.get("url", "")))
+    if pr.get("state") == "MERGED":
+        return BranchStatus(branch, "integrated", target, "-", "-", str(pr.get("url", "")))
     ready = not pr.get("isDraft") and review == "APPROVED" and checks == "success"
     if ready:
         state = "ready"
@@ -352,46 +388,17 @@ def inspect(
     return BranchStatus(branch, state, target, review, checks, str(pr.get("url", "")))
 
 
-def _list_branches_compat(repo: str, prefixes: Sequence[str]) -> list[str]:
-    """Keep monkeypatched one-argument list_branches callers working."""
-    try:
-        return list_branches(repo, prefixes)
-    except TypeError:
-        return list_branches(repo)
-
-
-def _inspect_compat(
-    repo: str,
-    branch: str,
-    *,
-    integration_template: str = DEFAULT_INTEGRATION_TEMPLATE,
-    version: str | None = None,
-    required_checks: Sequence[str] | None = None,
-) -> BranchStatus:
-    """Keep monkeypatched two-argument inspect callers working."""
-    try:
-        return inspect(
-            repo,
-            branch,
-            integration_template=integration_template,
-            version=version,
-            required_checks=required_checks,
-        )
-    except TypeError:
-        return inspect(repo, branch)
-
-
 def inventory(args: argparse.Namespace) -> int:
     repo = resolve_repo(getattr(args, "repo", None))
     options = resolve_options(args)
     statuses = [
-        _inspect_compat(
+        inspect(
             repo,
             branch,
             integration_template=options["integration_template"],
             required_checks=options["required_checks"],
         )
-        for branch in _list_branches_compat(repo, options["requirement_prefixes"])
+        for branch in list_branches(repo, options["requirement_prefixes"])
     ]
     for status in statuses:
         if status.state not in CONTRACT_STATES:
@@ -443,12 +450,14 @@ def initialize(args: argparse.Namespace) -> int:
 
 def reuse(args: argparse.Namespace) -> int:
     version = accept_version(args)
+    resolve_options(args)
     print(json.dumps({"action": "reuse", "version": version}, ensure_ascii=False))
     return 0
 
 
 def tag(args: argparse.Namespace) -> int:
     version = accept_version(args)
+    resolve_options(args)
     print(json.dumps({"action": "tag", "version": version, "tag": f"v{version}"}, ensure_ascii=False))
     return 0
 
@@ -473,7 +482,7 @@ def should_delete_hidden_candidate(
 
 def hidden_candidate_ref(template: str, version: str, attempt: str | int) -> str:
     """Resolve a hidden candidate ref that cannot be used as a PR branch."""
-    if not template or not template.startswith(DEFAULT_CANDIDATE_REF_PREFIX):
+    if not isinstance(template, str) or not template.startswith(DEFAULT_CANDIDATE_REF_PREFIX):
         raise RuntimeError(
             f"release_candidate_template must start with {DEFAULT_CANDIDATE_REF_PREFIX!r}; got {template!r}"
         )
@@ -482,12 +491,14 @@ def hidden_candidate_ref(template: str, version: str, attempt: str | int) -> str
             "release_candidate_template may only use {version} and {attempt}; got " + repr(template)
         )
     require_numeric_version(version)
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", str(attempt)):
+        raise RuntimeError("attempt must be a single nonempty ref component")
     rendered = template.replace("{version}", version).replace("{attempt}", str(attempt))
     if "{" in rendered or "}" in rendered:
         raise RuntimeError(f"release_candidate_template has unsupported placeholders: {template!r}")
     if not rendered.startswith(DEFAULT_CANDIDATE_REF_PREFIX):
         raise RuntimeError(f"hidden candidate ref must stay under {DEFAULT_CANDIDATE_REF_PREFIX!r}")
-    return rendered
+    return check_ref(rendered)
 
 
 def hidden_candidate_in_pull_requests(
@@ -510,13 +521,15 @@ def select(args: argparse.Namespace) -> int:
     require_numeric_version(args.version)
     options = resolve_options(args)
     repo = resolve_repo(getattr(args, "repo", None))
-    available = set(_list_branches_compat(repo, options["requirement_prefixes"]))
+    available = set(list_branches(repo, options["requirement_prefixes"]))
     requested = [branch.strip() for branch in args.branches.split(",") if branch.strip()]
+    if not requested or len(requested) != len(set(requested)):
+        raise RuntimeError("select requires distinct branches")
     missing = sorted(set(requested) - available)
     if missing:
         raise RuntimeError(f"Branches not found in {repo}: {', '.join(missing)}")
     statuses = [
-        _inspect_compat(
+        inspect(
             repo,
             branch,
             integration_template=options["integration_template"],
@@ -566,7 +579,7 @@ def add_branch_options(parser: argparse.ArgumentParser) -> None:
 
 def main() -> int:
     repository_option = argparse.ArgumentParser(add_help=False)
-    repository_option.add_argument("--repo", help="OWNER/REPO; defaults to the current gh repository")
+    repository_option.add_argument("--repo", default=argparse.SUPPRESS, help="OWNER/REPO; defaults to the current gh repository")
     parser = argparse.ArgumentParser(description=__doc__, parents=[repository_option])
     subparsers = parser.add_subparsers(dest="command", required=True)
     inventory_parser = subparsers.add_parser(
@@ -599,7 +612,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return args.handler(args)
-    except RuntimeError as error:
+    except (RuntimeError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
