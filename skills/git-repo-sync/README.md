@@ -127,7 +127,9 @@ tracked changes, untracked entries, and ignored entries. With `--json`, look for
 `worktree_blocking_paths` on the local plan entry. A branch archive preserves
 its commit history, so handle these files separately before removing a checkout.
 
-Remote deletion requires a single push URL matching the fetch URL. If the
+Pruning with `--apply` requires live default branch verification. History checks
+ignore local replacements and grafts. Remote deletion requires the standard
+branch tracking mapping and a single push URL matching the fetch URL. If the
 branch moves after the audit, its lease blocks deletion. With `--check-prs`,
 the tool checks PRs associated with head branches of the selected GitHub
 remote, including PRs to another repository.

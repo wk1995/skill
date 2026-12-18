@@ -127,6 +127,9 @@ class Git:
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_OPTIONAL_LOCKS"] = "0"
+        # Local presentation overrides cannot establish upstream ancestry.
+        env["GIT_NO_REPLACE_OBJECTS"] = "1"
+        env["GIT_GRAFT_FILE"] = os.devnull
         if extra_env:
             env.update(extra_env)
         result = subprocess.run(
@@ -229,6 +232,14 @@ def check_push_destination(git: Git, remote: str) -> None:
     push_urls = git.out("remote", "get-url", "--push", "--all", "--", remote).splitlines()
     if len(fetch_urls) != 1 or push_urls != fetch_urls:
         raise Refusal(f"remote {remote!r} must have one push URL matching its fetch URL")
+    # Push also updates or removes the local destination of the fetch
+    # refspec. A custom mapping can delete an unselected local branch.
+    specs = git.run("config", "--get-all", f"remote.{remote}.fetch", check=False)
+    if specs.returncode not in (0, 1) or any(
+        spec.removeprefix("+") != f"refs/heads/*:refs/remotes/{remote}/*"
+        for spec in specs.stdout.splitlines()
+    ):
+        raise Refusal("remote deletion requires the standard branch tracking refspec")
     mirror = git.run("config", "--type=bool", "--get", f"remote.{remote}.mirror", check=False)
     if mirror.returncode == 0 and is_true(mirror.stdout):
         raise Refusal(f"remote {remote!r} is configured as a push mirror")
@@ -2076,6 +2087,14 @@ def apply_prune_plan(
 
     if any(item["target"] == "remote" and item["action"] == "delete" for item in plan):
         check_push_destination(repo.git, remote)
+    if snapshot.get("offline"):
+        raise Refusal("prune --apply requires online verification of the default branch")
+    live_default = remote_default_branch(repo.git, remote)
+    if not live_default or live_default != snapshot["repo"]["detected_default_branch"]:
+        raise Refusal("remote default branch changed or could not be verified")
+    base = snapshot["repo"]["default_branch"]
+    if remote_heads(repo.git, remote).get(base) != snapshot["repo"]["default_sha"]:
+        raise Refusal("merge base changed after planning")
     failed_removals: set[str] = set()
     for item in plan:
         if item["action"] != "delete":
@@ -2091,6 +2110,10 @@ def apply_prune_plan(
             checkout = item.get("worktree") if local else item.get("checked_out")
             remove = bool(item.get("remove_worktree_dir"))
             validate_prune_checkout(repo.git, item["name"], checkout, local=local, remove=remove)
+            if item["name"] in (base, live_default) or is_protected(
+                item["name"], base, snapshot["repo"]["protected_patterns"]
+            ):
+                raise Refusal("protected branch")
             ref = archive_tip(repo.git, item["name"], item["sha"])
             item["archive_ref"] = ref
             if item["target"] == "local":
@@ -2227,6 +2250,8 @@ def cmd_prune(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         parser.error("--allow-unmerged requires one or more --branch names")
     if args.gone and args.target == "remote":
         parser.error("--gone applies to local branches")
+    if args.apply and args.offline:
+        parser.error("prune --apply requires online verification of the default branch")
     if args.target in ("remote", "all") and args.offline:
         parser.error("--offline cannot delete remote branches")
     if args.stale_days is not None and args.stale_days < 0:

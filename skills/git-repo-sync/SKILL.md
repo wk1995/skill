@@ -130,7 +130,9 @@ unmerged branch can only be removed when the user names it and passes
   anything. Abort if the archive cannot be created or verified.
 - Delete a remote branch with
   `git push --force-with-lease=refs/heads/<branch>:<sha> --delete`. The remote
-  must have one push URL matching its fetch URL. A moved branch is rejected.
+  must have one push URL matching its fetch URL and standard fetch mappings.
+  Cleanup with `--apply` requires a live default branch check. Commits are
+  compared without local replacement refs or grafts. A moved branch is rejected.
 - A tracked worktree change blocks updating the current branch. Untracked files
   never block an `update-ref` fast-forward of a non-current branch and are
   preserved. On the current branch they are preserved too, but git refuses the

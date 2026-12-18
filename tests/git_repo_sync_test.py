@@ -188,6 +188,73 @@ class RepoSyncCliTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.fx = Fixture(Path(self.temporary.name))
 
+    def test_remote_delete_rejects_side_effecting_refspecs(self):
+        fx = self.fx
+        tip = fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        fx.branch(fx.b, "local-only", tip)
+        fx.branch(fx.b, "topic", tip)
+        fx.git_run(fx.b, "config", "--replace-all", "remote.origin.fetch",
+                   "+refs/heads/topic:refs/heads/local-only")
+        with self.assertRaises(module.Refusal):
+            module.delete_remote_branch(module.Git(fx.b), "origin", "topic", tip)
+        for target in ("remote", "all"):
+            result = fx.tool(fx.b, "prune", "--target", target, "--branch", "topic", "--apply")
+            fx.assert_exit(result, 2)
+            self.assertIn("refspec", result.stderr)
+            self.assertEqual(fx.sha(fx.b, "local-only"), tip)
+            self.assertEqual(fx.sha(fx.b, "topic"), tip)
+            self.assertEqual(fx.remote_heads()["topic"], tip)
+            self.assertEqual(fx.git_run(fx.b, "for-each-ref", module.ARCHIVE_PREFIX).stdout, "")
+        fx.git_run(fx.b, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+        for expected in (1, 0):
+            result = fx.tool_json(fx.b, "prune", "--target", "remote", "--apply")
+            self.assertEqual(len(result["deleted"]), expected)
+            self.assertEqual(fx.sha(fx.b, "local-only"), tip)
+
+    def test_local_history_overrides_do_not_change_merge_proof(self):
+        fx = self.fx
+        tip = fx.create_remote_branch("topic", file="new.txt", content="unmerged\n")
+        fx.fetch(fx.b)
+        fx.branch(fx.b, "topic", tip)
+        default = fx.sha(fx.b, "HEAD")
+        for mode in ("replace", "graft", "env"):
+            env = fx.env
+            graft = fx.b / ".git/info/grafts"
+            if mode == "replace":
+                fx.git_run(fx.b, "replace", "--graft", default, tip)
+            else:
+                if mode == "env":
+                    graft = fx.root / "custom"
+                    env = {**env, "GIT_GRAFT_FILE": str(graft)}
+                graft.write_text(f"{default} {tip}\n")
+            snapshot = json.loads(fx.tool(fx.b, "audit", "--json", env=env).stdout)
+            for target in ("local", "remote"):
+                record = next(r for r in snapshot[target+"_branches"] if r["name"] == "topic")
+                self.assertFalse(record["merged"], mode)
+            result = fx.tool(fx.b, "prune", "--target", "all", "--branch", "topic", "--apply", env=env)
+            fx.assert_exit(result, 2)
+            self.assertEqual(fx.remote_heads()["topic"], tip)
+            self.assertEqual(fx.sha(fx.b, "topic"), tip)
+            if mode == "replace":
+                fx.git_run(fx.b, "replace", "-d", default)
+            else:
+                graft.unlink()
+
+    def test_apply_requires_verified_live_default(self):
+        fx = self.fx
+        tip = fx.create_remote_branch("topic")
+        fx.fetch(fx.b)
+        fx.branch(fx.b, "topic", tip)
+        fx.git_run(fx.origin, "symbolic-ref", "HEAD", "refs/heads/missing")
+        for flags in ([], ["--default-branch", "main"], ["--offline"]):
+            refused = fx.tool(fx.b, "prune", "--apply", "--branch", "topic", *flags)
+            fx.assert_exit(refused, 2)
+            self.assertEqual(fx.sha(fx.b, "topic"), tip)
+        fx.git_run(fx.origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        fx.assert_exit(fx.tool(fx.b, "prune", "--apply"), 0)
+        self.assertEqual(fx.tool_json(fx.b, "prune", "--apply")["deleted"], [])
+
     def test_fetch_cannot_update_branches_or_prune_tags(self) -> None:
         fx = self.fx
         old = fx.sha(fx.b, "HEAD")
