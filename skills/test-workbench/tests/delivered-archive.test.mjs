@@ -64,3 +64,38 @@ test('published Issue reads identify the missing index, round snapshot and acces
   assert.deepEqual((await source.read()).state,state);
   assert.equal(api.writes(),writes);
 });
+
+test('hidden working-tree pointers cannot substitute a different generation for the delivered commit',async t=>{
+  const repo=await mkdtemp(path.join(os.tmpdir(),'delivery-pointer-'));
+  t.after(()=>rm(repo,{recursive:true,force:true}));
+  await initFixtureRepo(repo);
+  const source=new FileSource({repoRoot:repo}),{definitions,state,expected}=archiveFixture();
+  const git=(...args)=>command('git',['-C',repo,...args]);
+  const pointer='testing/testflow/workspace.json',file=path.join(repo,pointer);
+  await source.initialize();
+  await source.write(0,definitions);
+  const original=await readFile(file);
+  await source.write(1,state);
+  const local=await readFile(file);
+  // Commit both generations but publish only the first one.
+  await writeFile(file,original);
+  await source.commit(1);
+  for(const flag of ['assume-unchanged','skip-worktree']){
+    await git('update-index','--'+flag,pointer);
+    await writeFile(file,local);
+    assert.equal(await git('status','--porcelain'),'');
+    const before=await git('ls-files','-v');
+    await assert.rejects(verifyDeliveredArchive(source,expected),/old.*committed/i);
+    assert.deepEqual(await readFile(file),local);
+    assert.equal(await git('ls-files','-v'),before);
+    await writeFile(file,original);
+    await git('update-index','--no-'+flag,pointer);
+    await assert.rejects(verifyDeliveredArchive(source,expected),/Round old is missing/);
+  }
+  await writeFile(file,local);
+  await source.commit(2);
+  const verified=await verifyDeliveredArchive(source,expected);
+  assert.equal(verified.revision,2);
+  assert.deepEqual(await verifyDeliveredArchive(source,expected),verified);
+  assert.equal(await git('status','--porcelain'),'');
+});

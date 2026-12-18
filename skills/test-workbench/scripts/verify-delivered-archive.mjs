@@ -20,7 +20,7 @@ export async function verifyDeliveredArchive(source, expected){
   }
   const description=`Expected rounds: ${[...ids].join(', ')}`;
   let loaded;
-  try{loaded=await source.read();}catch(error){throw new Error(`${description}. ${error.message}`,{cause:error});}
+  try{loaded=await source.read({verifyCommitted:true});}catch(error){throw new Error(`${description}. ${error.message}`,{cause:error});}
   const {state,info}=loaded;
   require(info.initialized,`${description}. ${info.mode==='github-issues'?'Workspace index or publication is missing':'Committed workspace pointer is missing'}`);
   require(info.mode!=='repository-files'||!info.dirty,`${description}. Test data must match committed files in a clean checkout`);

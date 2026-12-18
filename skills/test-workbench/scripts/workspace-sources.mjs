@@ -125,10 +125,27 @@ export class FileSource{
     const state={...definitions,rounds,annotations};validate(state);require(canonical(await this.json(path.join(dir,'conclusions.json')))===canonical(testConclusions(state)),'Test conclusion does not match records');return state;
   }
 
-  async read(){const loaded=await this.load();const currentFiles=loaded.initialized?['owner.json','workspace.json',...['definitions.json','records.json','annotations.json','conclusions.json'].map(f=>path.join('snapshots',loaded.generation,f))].map(f=>path.join(this.dataDir,f)):[];
+  async read({verifyCommitted=false}={}){const loaded=await this.load();const currentFiles=loaded.initialized?['owner.json','workspace.json',...['definitions.json','records.json','annotations.json','conclusions.json'].map(f=>path.join('snapshots',loaded.generation,f))].map(f=>path.join(this.dataDir,f)):[];
     const tracked=loaded.initialized?(await this.git(['ls-files','--',...currentFiles])).split('\n').filter(Boolean):[];
     const dirty=Boolean(await this.git(['status','--porcelain','--untracked-files=all','--',...['owner.json','workspace.json','snapshots'].map(f=>path.join(this.dataDir,f))]))||loaded.initialized&&tracked.length!==currentFiles.length;
-    return {state:loaded.state,info:{mode:'repository-files',repository:this.repoRoot,path:this.dataDir,workspace:this.workspace,initialized:loaded.initialized,persistence:loaded.initialized?'working-tree':'not-initialized',head:await this.git(['rev-parse','HEAD']),branch:await this.git(['branch','--show-current']),dirty}};}
+    const head=await this.git(['rev-parse','HEAD']);
+    if(verifyCommitted&&loaded.initialized&&!dirty){
+      // Index flags can hide local changes from status. Check the published
+      // pointer and every file it selects against one pinned Git tree.
+      for(const file of currentFiles){
+        const name=file.split(path.sep).join('/');
+        const entry=await this.git(['--no-replace-objects','ls-tree','-z',head,'--',name]);
+        const match=/^100(?:644|755) blob ([0-9a-f]+)\t/.exec(entry);
+        require(match&&entry.slice(match[0].length)===name+'\0', 'Missing committed file: '+name);
+        const committed=JSON.parse(await this.git(['--no-replace-objects','cat-file','blob',match[1]]));
+        const local=await this.json(path.join(this.repoRoot,file));
+        require(canonical(local)===canonical(committed),'Data differs from committed file: '+name);
+        if(file===path.join(this.dataDir,'workspace.json'))require(committed.generation===loaded.generation&&committed.digest===digest(loaded.state),
+          'The committed workspace pointer changed during verification');
+      }
+      require(await this.git(['rev-parse','HEAD'])===head,'HEAD changed during delivery verification');
+    }
+    return {state:loaded.state,info:{mode:'repository-files',repository:this.repoRoot,path:this.dataDir,workspace:this.workspace,initialized:loaded.initialized,persistence:loaded.initialized?'working-tree':'not-initialized',head,branch:await this.git(['branch','--show-current']),dirty}};}
 
   async #publish(state){
     validate(state);await this.owned();const id=randomUUID(),dir=path.join(this.root,'snapshots',id);await this.safe(dir);await fs.mkdir(dir,{recursive:true});
