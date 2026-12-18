@@ -81,7 +81,6 @@ function render() {
   select('plan',state.plans.filter(item=>item.version===plan?.version).map(item=>[item.id,item.title]),planId);
   let round=state.rounds.find(item=>item.id===roundId&&item.planId===planId); roundId=round?.id??'';
   select('round',[['','选择执行轮次'],...model.roundsFor(state,planId).map(item=>[item.id,roundOptionLabel(item)])],roundId);
-  $('case-library').disabled=!plan;
   $('case-library').setAttribute('aria-pressed',String(Boolean(plan&&!round&&view==='cases'&&!linkError)));
   const definitions=round?.cases??plan?.cases??[];
   $('identity').replaceChildren();
@@ -330,6 +329,8 @@ function roundSelectionInput(origin=updateUnfinishedSource()){
 }
 const roundPreviewKey=({input,origin})=>JSON.stringify([input,origin.round?.id]);
 function updateRoundPreview(){
+  // busy() restores the old control states before this final refresh.
+  $('case-library').disabled=pendingAction||!state.plans.length;
   const form=$('round-form');form.elements.cases.required=!form.elements.fullRegression.checked&&!form.elements.unfinished.checked;
   const origin=updateUnfinishedSource();
   let key='';try{key=roundPreviewKey(roundSelectionInput(origin));}catch{}

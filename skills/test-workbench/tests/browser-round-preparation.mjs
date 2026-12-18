@@ -17,10 +17,27 @@ try{
   for(const source of [new FileSource({repoRoot:root}),new FakeGitHub().source()]){
     await source.initialize();
     const fixture=multiChangeArchive();fixture.revision=1;
-    await source.write(0,fixture);
+
     const app=await createWorkbenchServer({source}),page=await browser.newPage();
     try{
+      const observer=await browser.newPage();
+      try {
+        for(const tab of [page,observer]){
+          await tab.goto(app.url);
+          await tab.locator('#detail .empty').waitFor();
+          assert(await tab.locator('#case-library').isDisabled());
+        }
+        await page.locator('#import').setInputFiles({name:'archive.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(fixture))});
+        await page.locator('#detail h2').waitFor();
+        await observer.locator('#reload').click();
+        for(const tab of [page,observer]){
+          await tab.locator('#detail h2').waitFor();
+          await tab.waitForFunction(()=>document.documentElement.dataset.busy==='false');
+          assert(await tab.locator('#case-library').isEnabled(),'First import or refresh must enable the case library');
+        }
+      } finally {await observer.close();}
       const oldLink='#plan=p&round=release&case=A&view=cases';
+      await page.goto("about:blank");
       await page.goto(app.url+oldLink);
       await page.locator('#detail [data-case-id="A"]').first().waitFor();
       assert.equal(await page.locator('#round').inputValue(),'release');
