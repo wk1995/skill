@@ -15,7 +15,7 @@ fail() {
 name="$(sed -n 's/^name: //p' "$SKILL_DIR/SKILL.md" | head -n 1)"
 version="$(sed -n 's/^  version: "\([^"]*\)"/\1/p' "$SKILL_DIR/SKILL.md" | head -n 1)"
 [[ "$name" == "build-pipeline-engineering" ]] || fail "unexpected name: $name"
-[[ "$version" == "2.1.0" ]] || fail "unexpected version: $version"
+[[ "$version" == "3.0.0" ]] || fail "unexpected version: $version"
 
 references=(
   android-app-build.md
@@ -24,6 +24,7 @@ references=(
   gradle-plugin-build.md
   paired-android-submodule-build.md
   build-pipeline-model.md
+  build-environment-and-identity.md
   windows-app-build.md
   linux-app-build.md
 )

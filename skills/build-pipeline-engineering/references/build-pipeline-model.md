@@ -23,8 +23,11 @@ An explicitly requested registry, store, or repository overrides the default des
 - Read version identity from source or declared build inputs; never commit version changes from this workflow.
 - Pin the toolchain and use repository-owned build scripts when available.
 - Load credentials only from protected secret stores and never expose them in logs or artifacts.
-- Build once, verify once, and upload that verified output rather than rebuilding per destination.
-- Generate a manifest and checksums from the final signed/packaged bytes, sufficient to connect each output to source, variant, toolchain, and workflow run. Include OS/distribution baseline, architecture, package format, runtime policy, signer or explicit unsigned status, file size, SHA-256, and verification results for Windows/Linux targets.
+- Build once, verify once, and upload that verified output under one declared upload owner rather than rebuilding or resending per destination. Consume the versioned handoff receipt; retrieved bytes must match the verified pre-upload digest.
+- Build identity is a stable digest over source SHA, target OS/ABI/format/variant, output-affecting non-source parameters, toolchain/dependency locks, external inputs, and signing configuration. Same SHA with different inputs cannot reuse a success; identical inputs reuse the verified original bytes.
+- Lock only inputs the project actually uses: immutable Action commits, full runtime/compiler/SDK/packager versions with download digests, native dependency locks or verified snapshot repositories. A restored cache still needs digest verification; a missing/invalid lock fails closed.
+- Report traceable, input-locked, and byte-reproducible as distinct levels. Hosted image labels are not fixed VM images and strict drift checks are project choices, not cross-project guarantees.
+- Generate a manifest and checksums from the final signed/packaged bytes, sufficient to connect each output to source, variant, toolchain, workflow run, and build-input digest. Include OS/distribution baseline, architecture, package format, runtime policy, signer or explicit unsigned status, file size, SHA-256, and verification results for Windows/Linux targets. Do not claim byte reproducibility without a digest comparison of a rebuild.
 - An artifact workflow may consume a tag but never creates, moves, or deletes source tags or branches.
 
 ## Contract checklist
@@ -44,6 +47,7 @@ An explicitly requested registry, store, or repository overrides the default des
 ## Failure semantics
 
 - Source-ref mismatch, missing toolchain, build failure, signature failure, or required-output mismatch blocks upload.
-- Upload failure means the artifact run is incomplete even if local packaging succeeded.
+- Upload failure or an unverified receipt means the artifact run is incomplete even if local packaging succeeded. An uncertain upload is reconciled, not resent blindly.
 - Optional telemetry or symbol upload may warn only when repository policy explicitly makes it non-blocking.
-- A retry uses the same resolved source commit. If a source version change is required, stop and return it to the source lifecycle.
+- A retry uses the same resolved source commit and build-input digest. If a source version change is required, stop and return it to the source lifecycle.
+- Environment-only validation is not a build: unexecuted stages are recorded as unverified and cannot inherit success from another host or earlier stage.
