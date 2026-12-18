@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Separate the case library from execution rounds and preview unfinished cases from a compatible or explicitly selected source round.
 - Acknowledge exact focused-round creation retries against the frozen round after the plan revision changes. New rounds still require a current preview and selection.
 
 ## [0.0.7] - 2026-11-10
