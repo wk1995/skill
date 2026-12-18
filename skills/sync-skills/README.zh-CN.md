@@ -98,6 +98,7 @@ python3 skills/sync-skills/scripts/skill_sync.py diff my-skill-id \
 
 - `status` 显示已登记角色、版本、摘要与分歧状态。无分歧结果仅覆盖这些角色；命名位置请使用 `relationships` 检查。
 - `status.registered_agent_installs` 展示已登记 Agent 安装位置及保存的来源证据；`clean` 仍只表示角色副本是否一致。
+- `status.retired_installs` 与 `status.orphaned_installs` 列出本组已不再管理的安装路径；只要有残留副本还在磁盘上，`clean` 就为 false。用 `link-location` 改变目标路径时会记录原路径，而不是悄悄留下第二个可被发现的副本；`--prune-retired` 会先做快照，且仅当该副本 `SKILL.md` 带有本组的 `metadata.sync_id` 时才删除。
 - `versions` 显示曾观察到的版本及其创建/更新时间。
 - `snapshots` 列出变更前创建的恢复点。
 - `diff` 比较快照、当前角色或明确路径，并报告新增、删除、修改的文本及二进制文件。

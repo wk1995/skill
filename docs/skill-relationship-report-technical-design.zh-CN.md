@@ -117,13 +117,19 @@ adapter 的目录名必须等于 `id`，ID 必须为小写连字符形式并在�
 {
   "local_skill_roots": [
     {"type": "home-relative", "path": ".codex/skills"},
-    {"type": "env", "name": "WORKBUDDY_SKILLS_ROOT", "required": false}
+    {"type": "env", "name": "WORKBUDDY_SKILLS_ROOT", "required": false},
+    {
+      "type": "env",
+      "name": "XDG_CONFIG_HOME",
+      "path": "opencode/skills",
+      "default_home": ".config/opencode/skills"
+    }
   ]
 }
 ```
 
 - `home-relative` 相对当前用户主目录解析，`path` 不允许绝对路径或 `..`。
-- `env` 读取命名环境变量；值必须解析为绝对路径。变量未设置且 `required: false` 时记录 `unresolved-root`；为必需项时 adapter 无效。
+- `env` 读取命名环境变量；值必须解析为绝对路径。可选的安全相对 `path` 追加到该绝对目录之后；可选 `default_home` 在变量未设置时回退到主目录下的相对路径，且不能与 `required: true` 同时使用。变量未设置、没有回退且 `required: false` 时记录 `unresolved-root`；为必需项时 adapter 无效。
 - 不从 adapter 执行 shell 命令，也不导入任意代码 resolver，避免只读报告成为代码执行入口。
 - `--local-root AGENT=PATH` 在内存中覆盖或补充对应 Builder 的 resolver 结果；不写回 adapter 或 registry。
 

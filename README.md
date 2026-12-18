@@ -6,7 +6,7 @@ Personal Skills is a monorepo for managing personal Agent Skills. Each Skill own
 
 ## Current State
 
-- Done: repository purpose, portable Skill conventions, declarative Codex, WorkBuddy, WorkBuddy AI, and DeepSeek Harness adapters, deterministic Agent builds, and PR validation.
+- Done: repository purpose, portable Skill conventions, declarative Codex, WorkBuddy, WorkBuddy AI, DeepSeek Harness, and OpenCode adapters, deterministic Agent builds, and PR validation.
 - Planned: shared management packages, CLI, MCP server, installation, registry publishing, and release automation.
 - Available now: the Python catalog validator and Agent builder shown below. The project-level `skills ...` CLI commands remain planned interfaces.
 
@@ -58,7 +58,10 @@ skill/
 |   |-- workbuddy-ai/
 |   |   |-- adapter.json
 |   |   `-- SKILL.append.md
-|   `-- dsh/
+|   |-- dsh/
+|   |   |-- adapter.json
+|   |   `-- SKILL.append.md
+|   `-- opencode/
 |       |-- adapter.json
 |       `-- SKILL.append.md
 |-- scripts/
@@ -92,10 +95,14 @@ Every Skill has a companion README with usage and trigger guidance. This table i
 <!-- skills-catalog:start -->
 | Skill | Purpose | Documentation |
 | --- | --- | --- |
+| `agent-client-projects` | Register local Git repositories and start requirements from an empty folder, a default parent or an existing project's repositories. New branches default to freshly fetched origin/main. Link the root and each worktree in Codex, Orca and WorkBuddy, audit and repair registrations, consolidate worktrees, and save or restore layouts. | [README](skills/agent-client-projects/README.md) |
 | `build-pipeline-engineering` | Configure, validate, run, and troubleshoot reproducible distributable builds from an exact source ref for Android, Windows, Linux, and plugins, including installer/package selection, CI, signing, runtime dependencies, verification, manifests, checksums, and uploads. For variant-based builds default to release; for CI output default to GitHub Actions Artifacts. Do not use for requirement branches, PR integration, source version changes, or tag creation. | [README](skills/build-pipeline-engineering/README.md) |
 | `choose-project-doc-location` | Choose paths for new or existing project documentation and organize document locations within a specified folder or project. Use for README, Wiki, PRDs, technical documents, and machine-readable state-machine specifications. Determine project ownership and recommend or apply suitable locations; do not manage document relationships, content schemas, or business semantics. | [README](skills/choose-project-doc-location/README.md) |
+| `email-management` | Manage selected QQ, NetEase, Gmail, Feishu and standard IMAP/SMTP mailboxes through existing CLI/MCP backends, with local-only account references, reading, search, drafts, authorized sending and basic management. Use for email-account setup and mailbox tasks; exclude mail-server administration and marketing campaigns. | [README](skills/email-management/README.md) |
+| `fork-repository-maintenance` | Plan adoption of existing forks, create selected-branch forks, manually synchronize same-name source branches while protecting an independent personal default branch, integrate upstream versions into personal work, and preserve or restore verified Git snapshots. Use for fork adoption and setup, source sync, personal fork upgrades, or code preservation; exclude ordinary Git operations, release trains, and Skill-copy synchronization. | [README](skills/fork-repository-maintenance/README.md) |
 | `git-commit-message` | Mandatory before every agent Git commit in any repository, including commit-and-push tasks, amend, message-file commits, and commits invoked through helpers. Check and normalize AI client/model attribution and optional machine/repository prefixes. Also use to configure policy or install its commit-msg hook; exclude read-only Git, staging alone, and push-only tasks. | [README](skills/git-commit-message/README.md) |
 | `pr-review-loop` | Review a specific pull request. Run the fix, commit, push, and re-review loop when the authenticated account is the pull-request author and either a project-scoped policy or Skill applies or a machine-wide policy lists the pull-request repository. The independent comment switch controls PR comments; max_rounds controls review cycles, with zero allowing one read-only review. Every posted comment carries the platform and model marker. The fix loop has review-cycle and retry limits. Use for requests to review a named pull request or continue its review. Do not use for a local-only report, a request forbidding both comments and code changes, or pull-request administration. | [README](skills/pr-review-loop/README.md) |
+| `runner-fleet` | Use Runner Fleet to check shared Windows, macOS and Ubuntu runners for a private GitHub repository, choose runs-on labels, prepare a workflow or diagnose a queued job or checkout timeout. | [README](skills/runner-fleet/README.md) |
 | `source-version-train` | Orchestrate source code from a requirement branch through a visible publish PR, a hidden release candidate, packaging and publish interfaces, and an immutable source tag. Use for feature/bugfix branches, dev and publish PRs, code gates, version metadata, or source tags; do not use to implement packaging or a publish destination. | [README](skills/source-version-train/README.md) |
 | `sync-skills` | Use when linking, converting, synchronizing, inventorying, reporting, repairing Agent installs with source provenance and build freshness checks, versioning, auditing, or rolling back Skill copies across repository, project, machine-wide, or explicit external locations. | [README](skills/sync-skills/README.md) |
 | `test-workbench` | Manage a reusable web testing workbench with standardized cases, execution records and revision-bound summaries. Freeze explicitly selected round scope and prerequisite cases; coordinate dependencies, next-test guidance, environments, Issue evidence, web/native annotations and repeat testing, using GitHub Issues by default or repository files. Verify shared historical rounds against the delivered source. Connect exact CI packages and PR changes across platforms when requested; external publication requires an explicit request. | [README](skills/test-workbench/README.md) |
@@ -267,6 +274,7 @@ python3 scripts/agent_build.py --list
 python3 scripts/agent_build.py --check
 python3 scripts/agent_build.py codex
 python3 scripts/agent_build.py dsh
+python3 scripts/agent_build.py opencode
 python3 scripts/agent_build.py workbuddy
 python3 scripts/agent_build.py workbuddy-ai
 ```

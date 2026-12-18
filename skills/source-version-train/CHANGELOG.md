@@ -4,9 +4,23 @@ All notable changes to this Skill are documented here.
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-14
+
+- Change-Type: fix
+- Summary: Replace the step-by-step restatement in both READMEs with purpose, usage, and trigger sections that link to `SKILL.md` and the contract, and publish the pending finalization, publication-policy, and tag-identity corrections under this release.
+- Compatibility: Documented triggers, non-triggers, procedure, inputs, outputs, and safety rules are unchanged; the release also carries corrections that restore previously documented behavior, and a repository that copied the earlier configuration template must apply its corrected visible-branch push setting.
+
+### Documentation
+
+- `README.md` and `README.zh-CN.md` now keep purpose, usage examples, triggers, and non-triggers, and link to `SKILL.md` and `references/code-train-contract.md` instead of restating the branch, candidate, packaging, publication, and finalization state machine.
+- Both language versions state the same rules, so a procedure change no longer needs synchronized edits in four places.
+- Regenerated the root Skill catalogs with `scripts/skill_catalog.py --write`.
+
+### Previously unreleased corrections
+
 - Clarify the separate protected finalization PR, correct the template's visible-branch push setting, and retain original candidate identity across publication retries and already-tagged resumes.
 - Apply the one-success publication policy consistently to configured destinations and require the sole fallback only when no destinations are configured.
-- Isolate remote tag/ancestry checks from fetch mappings, replacement refs, and grafts; cover unchanged refs and false-ancestry rejection with regression fixtures. Version remains `3.0.0` at the user's request.
+- Isolate remote tag/ancestry checks from fetch mappings, replacement refs, and grafts; cover unchanged refs and false-ancestry rejection with regression fixtures.
 
 ## [3.0.0] - 2026-10-28
 
