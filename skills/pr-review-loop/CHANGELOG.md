@@ -4,6 +4,19 @@ All notable changes to this Skill are documented here.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-18
+
+- Change-Type: breaking
+- Summary: Make git-commit-message policy the sole authority for commit attribution, add AI-agent comment author guidance, and require regression tests plus CI checks for every confirmed review finding.
+- Compatibility: PR comment markers and review modes are unchanged. Existing repository commit conventions and `ai_prefix: false` remain valid; the new regression-evidence rule applies to future fix rounds and does not rewrite past reviews.
+
+- Breaking-Change: A locally verified fix without CI coverage could previously complete a round. It now counts as partial and stops the loop. Commits may omit the former platform/model prefix.
+- Migration: Connect regression checks to CI, handle partial results before rerunning, and update commit parsers to follow git-commit-message policy or the repository convention when unavailable. Keep the existing PR comment marker.
+
+- The Attribution table no longer defines a commit-side platform/model format; fix commits must follow `git-commit-message` policy and preflight instead.
+- Comment author identity prefers an authenticated AI agent/platform account and never impersonates another user; the round report records the identity used.
+- Every confirmed finding requires a failing-before/passing-after regression test or executable check wired into CI before the fix is called complete, with explicit partial-fix reporting when it cannot be added.
+
 ## [1.0.0] - 2026-10-15
 
 - Change-Type: breaking
