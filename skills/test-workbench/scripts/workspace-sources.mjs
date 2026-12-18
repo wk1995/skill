@@ -47,7 +47,8 @@ export class GitHubSource{
   identity(issue,kind,key){if(issue.pull_request)return false;try{const data=unpack(issue.body);return data.format===FORMAT&&data.workspace===this.workspace&&data.kind===kind&&(key===undefined||data.key===key);}catch{return false;}}
   async indexIssue(){
     if(!this.index){const matches=(await this.issues()).filter(item=>this.identity(item,'index'));require(matches.length<=1,'发现多个工作台索引，请使用 --issue 明确选择');if(!matches.length)return null;this.index=matches[0].number;}
-    const issue=await this.api('GET',`repos/${this.repo}/issues/${this.index}`);require(this.identity(issue,'index'),'指定 Issue 不是此工作台索引');return issue;
+    let issue;try{issue=await this.api('GET',`repos/${this.repo}/issues/${this.index}`);}catch(error){throw new Error(`Workspace index Issue #${this.index} is missing or inaccessible: ${error.message}`,{cause:error});}
+    require(this.identity(issue,'index'),'指定 Issue 不是此工作台索引');return issue;
   }
   async #entity(key,title){const matches=(this.inventory??await this.issues()).filter(item=>this.identity(item,'entity',key));require(matches.length<=1,'Duplicate entity Issues; inspect before retrying');if(matches.length)return matches[0];
     const result=await this.api('POST',`repos/${this.repo}/issues`,{title:title.slice(0,180),body:packet({format:FORMAT,workspace:this.workspace,kind:'entity',key})});require(number(result.number)&&result.user?.login===this.actor,'Issue write identity uncertain; inspect before retrying');this.inventory?.push(result);return result;
@@ -76,12 +77,16 @@ export class GitHubSource{
   async load(){
     const issue=await this.indexIssue();if(!issue)return {state:empty(),initialized:false};
     const index=unpack(issue.body);if(index.manifest===null){require(index.revision===0,'Invalid empty index');return {state:empty(),initialized:true};}
-    const manifest=await this.readDocument(index.manifest);require(manifest.revision===index.revision,'Index revision mismatch');
+    const read=async(ref,context)=>{
+      try{return await this.readDocument(ref);}
+      catch(error){throw new Error(`Published ${context} is missing, inaccessible or invalid: ${error.message}`,{cause:error});}
+    };
+    const manifest=await read(index.manifest,`manifest of index #${issue.number}`);require(manifest.revision===index.revision,'Index revision mismatch');
     const {testConclusions:conclusionRef,...archiveManifest}=manifest;const state={...archiveManifest,plans:[],rounds:[],annotations:[]};
-    for(const plan of manifest.plans){const cases=[];for(const ref of plan.cases)cases.push(await this.readDocument(ref));state.plans.push({...plan,cases});}
-    for(const ref of manifest.rounds)state.rounds.push(await this.readDocument(ref));
-    for(const ref of manifest.annotations??[])state.annotations.push(await this.readDocument(ref));
-    validate(state);require(canonical(await this.readDocument(conclusionRef))===canonical(testConclusions(state)),'Test conclusion does not match records');return {state,initialized:true,manifest};
+    for(const plan of manifest.plans){const cases=[];for(const ref of plan.cases)cases.push(await read(ref,`case snapshot ${ref?.key??'(unknown)'}`));state.plans.push({...plan,cases});}
+    for(const ref of manifest.rounds)state.rounds.push(await read(ref,`round snapshot ${ref?.key??'(unknown)'}`));
+    for(const ref of manifest.annotations??[])state.annotations.push(await read(ref,`annotation snapshot ${ref?.key??'(unknown)'}`));
+    validate(state);require(canonical(await read(conclusionRef,'test conclusions'))===canonical(testConclusions(state)),'Test conclusion does not match records');return {state,initialized:true,manifest};
   }
   async read(){const loaded=await this.load();return {state:loaded.state,info:{mode:'github-issues',repository:`${this.hostname}/${this.repo}`,workspace:this.workspace,actor:this.actor,initialized:loaded.initialized,issue:this.index??null,url:this.index?`https://${this.hostname}/${this.repo}/issues/${this.index}`:null,persistence:loaded.initialized?'github-issues':'not-initialized'}};}
   async initialize(){await this.preflight();if(await this.indexIssue())return this.read();const issue=await this.api('POST',`repos/${this.repo}/issues`,{title:`Testflow · ${this.workspace}`,body:packet({format:FORMAT,workspace:this.workspace,kind:'index',revision:0,manifest:null})});require(number(issue.number)&&issue.user?.login===this.actor,'Index creation uncertain; inspect before retrying');this.index=issue.number;return this.read();}
@@ -120,10 +125,27 @@ export class FileSource{
     const state={...definitions,rounds,annotations};validate(state);require(canonical(await this.json(path.join(dir,'conclusions.json')))===canonical(testConclusions(state)),'Test conclusion does not match records');return state;
   }
 
-  async read(){const loaded=await this.load();const currentFiles=loaded.initialized?['owner.json','workspace.json',...['definitions.json','records.json','annotations.json','conclusions.json'].map(f=>path.join('snapshots',loaded.generation,f))].map(f=>path.join(this.dataDir,f)):[];
+  async read({verifyCommitted=false}={}){const loaded=await this.load();const currentFiles=loaded.initialized?['owner.json','workspace.json',...['definitions.json','records.json','annotations.json','conclusions.json'].map(f=>path.join('snapshots',loaded.generation,f))].map(f=>path.join(this.dataDir,f)):[];
     const tracked=loaded.initialized?(await this.git(['ls-files','--',...currentFiles])).split('\n').filter(Boolean):[];
     const dirty=Boolean(await this.git(['status','--porcelain','--untracked-files=all','--',...['owner.json','workspace.json','snapshots'].map(f=>path.join(this.dataDir,f))]))||loaded.initialized&&tracked.length!==currentFiles.length;
-    return {state:loaded.state,info:{mode:'repository-files',repository:this.repoRoot,path:this.dataDir,workspace:this.workspace,initialized:loaded.initialized,persistence:loaded.initialized?'working-tree':'not-initialized',head:await this.git(['rev-parse','HEAD']),branch:await this.git(['branch','--show-current']),dirty}};}
+    const head=await this.git(['rev-parse','HEAD']);
+    if(verifyCommitted&&loaded.initialized&&!dirty){
+      // Index flags can hide local changes from status. Check the published
+      // pointer and every file it selects against one pinned Git tree.
+      for(const file of currentFiles){
+        const name=file.split(path.sep).join('/');
+        const entry=await this.git(['--no-replace-objects','ls-tree','-z',head,'--',name]);
+        const match=/^100(?:644|755) blob ([0-9a-f]+)\t/.exec(entry);
+        require(match&&entry.slice(match[0].length)===name+'\0', 'Missing committed file: '+name);
+        const committed=JSON.parse(await this.git(['--no-replace-objects','cat-file','blob',match[1]]));
+        const local=await this.json(path.join(this.repoRoot,file));
+        require(canonical(local)===canonical(committed),'Data differs from committed file: '+name);
+        if(file===path.join(this.dataDir,'workspace.json'))require(committed.generation===loaded.generation&&committed.digest===digest(loaded.state),
+          'The committed workspace pointer changed during verification');
+      }
+      require(await this.git(['rev-parse','HEAD'])===head,'HEAD changed during delivery verification');
+    }
+    return {state:loaded.state,info:{mode:'repository-files',repository:this.repoRoot,path:this.dataDir,workspace:this.workspace,initialized:loaded.initialized,persistence:loaded.initialized?'working-tree':'not-initialized',head,branch:await this.git(['branch','--show-current']),dirty}};}
 
   async #publish(state){
     validate(state);await this.owned();const id=randomUUID(),dir=path.join(this.root,'snapshots',id);await this.safe(dir);await fs.mkdir(dir,{recursive:true});

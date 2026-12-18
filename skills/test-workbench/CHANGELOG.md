@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Verify shared historical rounds from the committed files or published Issue snapshots, and identify missing source data before opening a historical link.
 - Define shared next-round preparation context and acceptance checks for webpage, WebMCP and API integrations.
 - Show chronological test history per change, with round links and the latest round's own verdict, tested source and coverage.
 - Separate the case library from execution rounds and preview unfinished cases from a compatible or explicitly selected source round.
