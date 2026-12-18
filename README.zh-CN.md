@@ -105,6 +105,7 @@ Agent Skills 规范只要求 `SKILL.md`，但本仓库额外要求双语使用�
 | `runner-fleet` | Runner Fleet 帮助 AI 查询私有仓库可用的 Windows、macOS 和 Ubuntu 共享自托管 runner，选择 GitHub Actions 的 `runs-on` 标签，生成工作流或排查排队和拉取源码超时。 | [README](skills/runner-fleet/README.zh-CN.md) |
 | `source-version-train` | `source-version-train` 把需求分支送入按版本划分的集成分支和可见的发布 PR，再生成不可见的发布候选，然后调用打包与发布，最终为实际打包的提交打 Tag。仓库声明的每个产物都必须在打 Tag 和合入默认分支之前存在；完全没有打包流程的仓库可以合入但不打 Tag。本 Skill 只编排源码：存在产物时由可用的 `build-pipeline-engineering` 打包，发布默认发送到 GitHub Actions Artifacts，不点名其他渠道。 | [README](skills/source-version-train/README.zh-CN.md) |
 | `sync-skills` | `sync-skills` 用于管理同一个 Agent Skill 在本仓库、其他项目、本机 Agent 安装目录、生成的 Agent 构建产物和明确指定的外部位置中的等价副本。它会记录稳定身份、来源、版本、摘要、快照与审计时间；比较或同步副本；盘点 Builder 关系；并通过来源记录、构建新鲜度检查和显式开发安装意图，从当前构建修复已登记的 Agent 安装。 | [README](skills/sync-skills/README.zh-CN.md) |
+| `test-workbench` | `test-workbench` 管理可复用的网页测试流程，统一测试用例、执行记录与绑定数据版本的测试总结；轮次只冻结明确选中的范围与必要前置依赖。工作台组织版本、方案、轮次、环境/设备、用例依赖、下一步测试、Issue 证据及批注，支持从交付的数据源校验共享历史轮次，并在需要时衔接不同平台的 CI 测试包和 PR 变更。普通 CI 只归档产物，对外发布须明确要求。当前技能版本：`0.1.0`。 | [README](skills/test-workbench/README.zh-CN.md) |
 <!-- skills-catalog:end -->
 
 本机 Skill 清单与跨项目映射见 [Skill 关系报告 PRD](docs/skill-relationship-report-prd.zh-CN.md)、随仓库维护的[技术设计](docs/skill-relationship-report-technical-design.zh-CN.md)和[测试计划](docs/skill-relationship-report-test-plan.zh-CN.md)。实际生成的关系报告仍只保存在本机；当前机器可读契约见 [skill-relationships.schema.json](schemas/skill-relationships.schema.json)。 报告运行时契约以随 Skill 分发的[校验器](skills/sync-skills/scripts/validate_skill_relationship_report.py)为权威。JSON Schema 用作互操作文档；运行时只使用其共享状态词汇，不执行 Draft 2020-12 引擎。
