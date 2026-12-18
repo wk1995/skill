@@ -2,7 +2,7 @@
 
 Language: **English** | [中文](README.zh-CN.md)
 
-`build-pipeline-engineering` configures and operates reproducible distributable-build pipelines for Android, Windows, Linux, and plugins from an exact source ref. It covers build variants, installer/package selection, environment setup, signing, runtime dependencies, installation verification, and output upload. For targets with variants, the default is `release`; in GitHub Actions, the default output destination is GitHub Actions Artifacts.
+`build-pipeline-engineering` configures and operates reproducible distributable-build pipelines for Android, Windows, Linux, and plugins from an exact source ref. It covers build variants, installer/package selection, environment setup and independent validation, build-input identity, verified upload receipts, signing, runtime dependencies, installation verification, and output upload. For targets with variants, the default is `release`; in GitHub Actions, the default output destination is GitHub Actions Artifacts.
 
 ## How To Use It
 
@@ -29,7 +29,7 @@ Public Windows signing uses a trusted code-signing provider or an existing signi
 
 ## When It Triggers
 
-Use this Skill for CI build configuration, build variants, signing environments, distributable packaging, APK/AAB/AAR/JAR/plugin/native outputs, Windows installers/portable bundles, Linux packages/archives, runtime dependency and installation checks, checksums, manifests, retention, GitHub Actions Artifacts, or an explicitly requested destination. For targets with variants, if none is provided, it uses `release` (or the build system's equivalent).
+Use this Skill for environment-only validation, handoff and receipt checks, CI build configuration, build variants, signing environments, distributable packaging, APK/AAB/AAR/JAR/plugin/native outputs, Windows installers/portable bundles, Linux packages/archives, runtime dependency and installation checks, checksums, manifests, retention, GitHub Actions Artifacts, or an explicitly requested destination. For targets with variants, if none is provided, it uses `release` (or the build system's equivalent).
 
 ## When It Does Not Trigger
 

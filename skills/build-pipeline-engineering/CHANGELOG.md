@@ -4,11 +4,13 @@ All notable changes to this Skill are documented here.
 
 ## [Unreleased]
 
-## [2.2.0] - 2026-12-15
+## [3.0.0] - 2026-12-18
 
-- Change-Type: feature
+- Change-Type: breaking
 - Summary: Add a shared versioned build handoff schema, full build-input identity, lock-maintenance and evidence-level rules, an environment-only validation stage, and platform capability/fault-injection guidance.
-- Compatibility: Existing Android/plugin/Windows/Linux build flows, immutable source-ref boundary, variant defaults, protected signing, and GitHub Actions Artifacts default remain supported. Repository-declared upload ownership and evidence states are additive; no existing command is removed.
+- Compatibility: Existing Android/plugin/Windows/Linux build flows, immutable source-ref boundary, variant defaults, protected signing, and GitHub Actions Artifacts default remain supported. Handoffs require new evidence. Local inspection and environment validation do not require upload.
+- Breaking-Change: A 2.1.0 pipeline could hand off a source SHA, checksums and an upload result without a locked build-input digest or per-file retrieval evidence. That record cannot establish success in 3.0.0.
+- Migration: Inventory locks and signing configuration, include the input digest in manifests, select one uploader, and compare each retrieved digest with the independently verified original. Update consumers to validate the v1 receipt before marking delivery complete. Keep historical receipts unchanged and reconcile pending uploads before retrying.
 
 - Add `build-handoff.schema.json` shared with `source-version-train`: one upload owner, verifiable destination receipt with retrieved-byte digest, and idempotent retries that reuse verified bytes.
 - Define a stable build-input digest and require manifests to keep input identity plus output digests; same SHA with different inputs cannot reuse a previous success.

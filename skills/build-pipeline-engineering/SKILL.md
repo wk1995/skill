@@ -1,9 +1,9 @@
 ---
 name: build-pipeline-engineering
-description: Configure, validate, run, and troubleshoot reproducible distributable builds from an exact source ref for Android, Windows, Linux, and plugins, including installer/package selection, CI, signing, runtime dependencies, verification, manifests, checksums, and uploads. For variant-based builds default to release; for CI output default to GitHub Actions Artifacts. Do not use for requirement branches, PR integration, source version changes, or tag creation.
+description: Configure, validate, run, and troubleshoot reproducible distributable builds from an exact source ref for Android, Windows, Linux, and plugins, including environment-only validation, build-input identity, verified upload receipts, installer/package selection, CI, signing, runtime dependencies, verification, manifests, checksums, and uploads. For variant-based builds default to release; for CI output default to GitHub Actions Artifacts. Do not use for requirement branches, PR integration, source version changes, or tag creation.
 metadata:
   sync_id: "build-pipeline-engineering"
-  version: "2.2.0"
+  version: "3.0.0"
   urls:
     - type: repository
       value: https://github.com/wk1995/skill.git
@@ -11,6 +11,7 @@ metadata:
       value: skills/build-pipeline-engineering
   triggering:
     include:
+      - Validate a packaging environment without building, or verify build inputs and destination receipts for an artifact handoff.
       - The user asks to configure or troubleshoot CI that builds, signs, packages, verifies, or uploads software outputs for a selected build variant.
       - The task produces APK, AAB, AAR, JAR, Gradle plugin, native, mapping, metadata, checksum, or archive outputs from a specified source ref.
       - The user asks to package source for Windows as an EXE installer, MSI, MSIX, or portable bundle, or for Linux as DEB, RPM, AppImage, or tar archives, including target architecture, runtime dependencies, and installation validation.
@@ -91,11 +92,11 @@ Do not add branch creation, PR management, version commits, merging, or tag crea
 ## Execute or Troubleshoot a Build
 
 1. Resolve the requested ref to an exact commit and ensure the worktree or CI checkout matches it.
-2. Select the stage boundary: inspect/configure, validate-environment, build, or upload/publish. Configuration alone never authorizes remote build, installation, or upload. An environment-only validation checks downloads, digests, tool versions, and imports without packaging or publishing.
+2. Select the stage boundary: inspect/configure, validate-environment, build, or upload/publish. Configuration alone never authorizes remote build, installation, or upload. An environment-only validation checks downloads, digests, tool versions, and imports without packaging or publishing. Stop at the requested stage. For upload-only requests, validate the existing files and receipt before any transfer and skip the build.
 3. Run the repository's existing build entry point; do not invent a parallel build path without explaining why.
 4. Verify every required artifact exists, has the expected version/variant/architecture, and is signed when required. For installers and Linux packages, inspect payload metadata and exercise the applicable install, launch, upgrade, and uninstall contract in a disposable target environment. Record unavailable checks explicitly; do not call a package installation-verified without target execution.
 5. Generate or validate the build manifest and checksums, including build-input identity.
-6. Upload exactly those verified files once under the declared upload owner. Do not rebuild separately for another destination; retries consume the original bytes and receipt after reconciling uncertain uploads.
+6. When upload is authorized, only the declared upload owner sends the verified files. Do not rebuild separately for another destination; retries consume the original bytes and receipt after reconciling uncertain uploads.
 7. Report source ref, commands, artifacts, signatures, checksums, build-input digest, destination/retrieved-byte receipt, retention, and any stage recorded as unverified, skipped, or failed. A stage that did not run never inherits an earlier success.
 
 For Android app retries, preserve the source ref. If a higher `versionCode` requires a source change, stop and return that work to the source lifecycle instead of editing it here.

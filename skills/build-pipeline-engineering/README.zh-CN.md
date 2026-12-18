@@ -2,7 +2,7 @@
 
 语言：[English](README.md) | **中文**
 
-`build-pipeline-engineering` 用于配置和执行 Android、Windows、Linux 及插件的可复现可分发构建流水线：从一个确定源码引用完成 build variant 选择、安装包格式选择、环境配置、签名、运行依赖处理、安装校验与输出上传。对于支持 variant 的目标，未指定时默认使用 `release`；在 GitHub Actions 中，构建输出默认上传到 GitHub Actions Artifacts。
+`build-pipeline-engineering` 用于配置和执行 Android、Windows、Linux 及插件的可复现可分发构建流水线：从一个确定源码引用完成 build variant 选择、安装包格式选择、环境配置与独立验证、构建输入标识、上传回执核验、签名、运行依赖处理、安装校验与输出上传。对于支持 variant 的目标，未指定时默认使用 `release`；在 GitHub Actions 中，构建输出默认上传到 GitHub Actions Artifacts。
 
 ## 如何使用
 
@@ -28,6 +28,8 @@ Windows/Linux 打包请尽可能提供技术栈和构建命令、目标系统或
 Windows 公开分发签名使用受信任的代码签名机构或已有签名服务；自签名证书需要受控的目标信任配置。未签名测试包会明确记录，不能满足正式签名要求。安装和升级检查在可丢弃的目标环境中执行，无法执行的检查会标为未验证。平台细节见 [Windows 指南](references/windows-app-build.md)和 [Linux 指南](references/linux-app-build.md)。
 
 ## 何时触发
+
+单独验证打包环境、检查构建交接或核验上传回执时也会触发。
 
 适用于 CI 构建配置、build variant、签名环境、可分发打包、APK/AAB/AAR/JAR/插件/原生输出、Windows 安装包和免安装包、Linux 软件包和归档、运行依赖与安装检查、校验和、构建清单、保留策略、GitHub Actions Artifacts，或用户明确指定的其他目标。对于支持 variant 的目标，未指定时默认使用 `release`（或构建系统中的等效名称）。
 

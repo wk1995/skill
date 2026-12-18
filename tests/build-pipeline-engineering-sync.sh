@@ -15,7 +15,7 @@ fail() {
 name="$(sed -n 's/^name: //p' "$SKILL_DIR/SKILL.md" | head -n 1)"
 version="$(sed -n 's/^  version: "\([^"]*\)"/\1/p' "$SKILL_DIR/SKILL.md" | head -n 1)"
 [[ "$name" == "build-pipeline-engineering" ]] || fail "unexpected name: $name"
-[[ "$version" == "2.2.0" ]] || fail "unexpected version: $version"
+[[ "$version" == "3.0.0" ]] || fail "unexpected version: $version"
 
 references=(
   android-app-build.md

@@ -24,6 +24,17 @@ receipt or idempotency key before resending. `destination_receipt.verified`
 requires the retrieved bytes to match the pre-upload SHA-256 of each declared
 artifact.
 
+Produce one receipt per uploaded bundle and destination. Give each file a
+unique name and record its own `retrieved_sha256`. Write the project's exact
+version and an explicit variant (use `not-applicable` for an unvaried target).
+The schema checks structure. Before accepting a success, the consumer must
+also match the repository, source, version, targets, build input digest, owner
+and destination to its independent request. Compare `expected_artifacts` and
+the unique file names to the active matrix. Reject missing or duplicate files,
+different destinations, sizes or digests, unmet signing policy and missing
+required gates. A failed or uncertain transfer records a reason and never
+permits release. Preserve the original bytes and reconcile the destination.
+
 ## Full build identity
 
 `build_input_digest` is a stable digest over every declared input that can
@@ -119,3 +130,17 @@ and uncertain upload. Use temporary directories and simulated destinations; no
 real tag, release, or product package is created. Keep the SKILL entry focused
 on routing, invariants, and output evidence, and keep platform-specific and
 maintenance detail in references.
+
+### Disposable checks
+
+Use two fixture files in an empty temporary workspace and a fake destination
+that counts uploads. Keep the original manifest outside the staging directory.
+
+| Injected condition | Expected result |
+| --- | --- |
+| Flip a byte of the second downloaded file | Reject the receipt even if the first file matches. |
+| Replace a cached tool while keeping its cache key | Reject the digest before running it. |
+| Remove a declared external input | Stop before packaging. |
+| Simulate a different compiler on the same host label | Report drift and leave environment verification pending. |
+| Change the workflow download but retain its old lock | Fail verification without updating the lock. |
+| Lose the response after the fake destination records the upload | Read back the receipt, verify both files and retry. The upload count stays one. |

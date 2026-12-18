@@ -19,12 +19,24 @@ assert schema["properties"]["schema_version"]["const"] == 1
 assert schema["properties"]["upload"]["properties"]["owner"]["enum"] == ["build", "publish"]
 assert schema["properties"]["build_input_digest"]["pattern"].startswith("^[0-9a-f]")
 assert set(schema["required"]) >= {"repository", "source_sha", "build_input_digest", "artifacts", "upload", "destination_receipt"}
+success = schema["allOf"][0]["then"]["properties"]
+assert {"run_id", "artifact_id", "retention_until"} <= set(success["upload"]["required"])
+assert success["destination_receipt"]["properties"]["uncertain"] == {"const": False}
+assert "source_ref_verified" in success["verification"]["required"]
+assert success["verification"]["properties"]["source_ref_verified"] == {"const": True}
+assert "expected_artifacts" in schema["required"]
+assert "variant" in schema["properties"]["targets"]["items"]["required"]
+item = success["artifacts"]["items"]
+assert "retrieved_sha256" in item["required"]
+assert item["properties"]["verification"] == {"const": "passed"}
+assert item["properties"]["signature_status"] == {"not": {"const": "failed"}}
+assert "failure_reason" in schema["allOf"][0]["else"]["required"]
 source_schema = source / "references/build-handoff.schema.json"
 if source_schema.exists():  # the matching source Skill PR may not be merged yet
     assert schema == json.loads(source_schema.read_text(encoding="utf-8"))
 
 frontmatter = (build / "SKILL.md").read_text(encoding="utf-8").split("---", 2)[1]
-assert re.search(r'^  version: "2\.2\.0"$', frontmatter, re.MULTILINE)
+assert re.search(r'^  version: "3\.0\.0"$', frontmatter, re.MULTILINE)
 
 skill = (build / "SKILL.md").read_text(encoding="utf-8")
 model = (build / "references/build-pipeline-model.md").read_text(encoding="utf-8")
@@ -49,8 +61,10 @@ for heading in ("如何使用", "何时触发", "何时不触发"):
     assert f"## {heading}" in chinese
 
 changelog = (build / "CHANGELOG.md").read_text(encoding="utf-8")
-assert "## [2.2.0] - 2026-12-15" in changelog
-assert "- Change-Type: feature" in changelog
+assert "## [3.0.0] - 2026-12-18" in changelog
+entry = changelog.split("## [3.0.0]", 1)[1].split("## [", 1)[0]
+for field in ("Change-Type: breaking","Breaking-Change:", "Migration:"):
+    assert "- " + field in entry
 assert "## [Unreleased]" in changelog
 
 print("PASS: build-pipeline handoff, identity, and evidence contracts")
