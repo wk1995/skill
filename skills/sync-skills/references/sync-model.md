@@ -39,7 +39,7 @@ Use this comparison chain:
 portable source -> manifest-v2 Agent build -> same-Agent local install
 ```
 
-An Agent build manifest records `sync_id`, core version, portable digest, adapter and artifact versions, output digest, and safe output path. Do not compare Codex and WorkBuddy output digests: their overlays intentionally differ.
+An Agent build manifest records `sync_id`, core version, portable digest, adapter and artifact versions, output digest, and safe output path. Do not compare Codex and WorkBuddy output digests: their overlays intentionally differ. A local copy under a shared root is attributed before comparison: a registered copy belongs to its registered `agent_id`; an unregistered copy belongs to the declaring Agent(s) whose trusted build digest matches its content; when no build matches, all declaring Agents are kept so the modification is still reported as `agent-install-diverged`.
 
 If a registered Agent install lacks `metadata.sync_id`, keep it visible as `registered-incomplete` and `missing-sync-id`. A trustworthy repair requires a matching same-Agent manifest-v2 build, a verified snapshot, staged installation, post-install identity/digest verification, registry provenance update, and report refresh. Preserve a divergent local copy unless the user explicitly authorizes replacement. A second repair of the same current build must not create another snapshot or change content.
 
@@ -52,6 +52,8 @@ Use `unlink-location` to explicitly remove a named location record when a stale 
 Role registration and overwrite commands check their paths against all registry roles and locations, including other groups. An incomplete adapter discovery blocks installation-protection decisions; read-only inventory can still report the adapter error and continue with valid Builders. Explicitly registered local locations are inventoried even below direct-child scan depth, with the same identity checks and physical-path deduplication.
 
 Install equivalence includes file execute bits, checked separately from the unchanged manifest-v2 content digest. A permission mismatch is `agent-install-diverged` and requires authorized snapshot/replacement. Repair and rollback verify staged and installed execute bits; Agent snapshot rollback also checks the current target's non-empty sync ID before modifying it.
+
+Local roots declared by one Builder are native to that Agent; a physical root declared by multiple Builders is a shared compatibility root that can hold only one Agent build variant. Prefer an Agent's unique resolved native root for new installs: `repair-agent-install` initializes an unregistered install there and fails closed when multiple native roots or only shared roots exist, requiring explicit `link-location`. Existing shared-root registrations stay valid; migrate them with `link-location --replace` to the native path followed by `repair-agent-install --prune-retired`.
 
 ## Repository-To-Machine Synchronization
 
@@ -74,7 +76,7 @@ For a request to synchronize all current repository Skills to this machine:
    explain remaining coverage outside that scope. Read-only inventory never
    builds implicitly. If the builder is unavailable in an installed copy, locate
    the trusted source checkout or report the missing prerequisite.
-4. Register selected sources with `link --repo` and selected installations with
+4. Register selected sources with `link --repo` and non-default or ambiguous installations with
    `link-location --kind local --agent-id <adapter-id>`, then use
    `repair-agent-install` for each selected pair. Inspect differences and honor
    the user's source/replacement authorization before using
@@ -167,7 +169,7 @@ For this skill, use:
 
 ```yaml
 metadata:
-  version: "0.7.0"
+  version: "0.8.0"
 ```
 
 When a group is synchronized, copy the selected source version to all targets. If target versions differ before sync, record them in the pre-sync snapshot and report the difference.

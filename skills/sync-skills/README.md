@@ -2,7 +2,7 @@
 
 Language: **English** | [中文](README.zh-CN.md)
 
-`sync-skills` manages equivalent copies of one Agent Skill across this repository, other projects, machine-wide Agent installations, generated Agent builds, and explicit external locations. It records stable identity, provenance, versions, digests, snapshots, and audit times; compares or synchronizes copies; reports Builder relationships in offline HTML, Markdown and JSON; and repairs registered Agent installations from current builds with source provenance and explicit development-install intent.
+`sync-skills` manages equivalent copies of one Agent Skill across this repository, other projects, machine-wide Agent installations, generated Agent builds, and explicit external locations. It records stable identity, provenance, versions, digests, snapshots, and audit times; compares or synchronizes copies; reports Builder relationships in offline HTML, Markdown and JSON; and initializes native or repairs registered Agent installations from current builds with source provenance and explicit development-install intent.
 
 ## How To Use It
 
@@ -62,6 +62,8 @@ python3 skills/sync-skills/scripts/skill_sync.py link-location my-skill-id \
 python3 skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id \
   --agent workbuddy
 ```
+
+Local roots are classified before installation. A root declared by one Builder is that Agent's native root; a root shared by several Builders, such as `~/.agents/skills`, is a compatibility fallback because one physical directory can hold only one Agent build variant. When `repair-agent-install` finds no registered local install for the Agent and exactly one resolved native root exists, it registers `local:<agent>` and installs to `<native-root>/<skill-name>`. Multiple native roots or shared-only roots fail closed until `link-location` selects a path. Existing shared-root registrations remain valid; migrate one to the native root with `link-location --replace` followed by `repair-agent-install --prune-retired`.
 
 Use `unlink-location` to remove a named location from the registry when it blocks a new registration. This changes registry metadata only; it does not delete or modify the location's files:
 
@@ -233,7 +235,7 @@ Use this Skill when the request:
 - involves repository, project, machine-wide, Agent-build, or explicit external copies of the same Skill;
 - needs stable identity, provenance URLs, version history, digests, snapshots, audit times, or file differences;
 - inventories local Skills, supported Builders, generated builds, Agent installations, or related projects;
-- repairs an incomplete or diverged registered Agent installation;
+- initializes an Agent installation in its unique native root or repairs an incomplete or diverged registered Agent installation;
 - retargets a registered local Agent install to another supported root, or migrates a stale identity from a non-shared old root; or
 - migrates legacy repository-local Skill synchronization state.
 

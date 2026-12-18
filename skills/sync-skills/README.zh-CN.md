@@ -2,7 +2,7 @@
 
 语言：[English](README.md) | **中文**
 
-`sync-skills` 用于管理同一个 Agent Skill 在本仓库、其他项目、本机 Agent 安装目录、生成的 Agent 构建产物和明确指定的外部位置中的等价副本。它会记录稳定身份、来源、版本、摘要、快照与审计时间；比较或同步副本；以离线 HTML、Markdown 和 JSON 报告 Builder 关系；并通过来源记录、构建新鲜度检查和显式开发安装意图，从当前构建修复已登记的 Agent 安装。
+`sync-skills` 用于管理同一个 Agent Skill 在本仓库、其他项目、本机 Agent 安装目录、生成的 Agent 构建产物和明确指定的外部位置中的等价副本。它会记录稳定身份、来源、版本、摘要、快照与审计时间；比较或同步副本；以离线 HTML、Markdown 和 JSON 报告 Builder 关系；并通过来源记录、构建新鲜度检查和显式开发安装意图，从当前构建初始化原生目录下的安装或修复已登记的 Agent 安装。
 
 ## 如何使用
 
@@ -62,6 +62,8 @@ python3 skills/sync-skills/scripts/skill_sync.py link-location my-skill-id \
 python3 skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id \
   --agent workbuddy
 ```
+
+安装前会先对本机根分类：只被一个 Builder 声明的根是该 Agent 的 native 根；被多个 Builder 共享的根（如 `~/.agents/skills`）是兼容兜底，因为同一物理目录只能承载一种 Agent 构建变体。当 `repair-agent-install` 找不到该 Agent 已登记的本机安装且恰好存在一个已解析的 native 根时，会登记 `local:<agent>` 并安装到 `<native-root>/<skill-name>`。存在多个 native 根或仅有共享根时会失败关闭，要求先用 `link-location` 指定路径。已有的共享根登记继续有效；要迁到 native 根，先用 `link-location --replace` 改登记路径，再运行 `repair-agent-install --prune-retired`。
 
 当某个命名位置阻塞新的登记时，使用 `unlink-location` 从 registry 移除它。该命令只修改 registry 元数据，不会删除或修改位置中的文件：
 
@@ -223,7 +225,7 @@ python3 skills/sync-skills/scripts/skill_sync.py migrate-state
 - 涉及同一个 Skill 的仓库、项目、机器级、Agent 构建或明确外部副本；
 - 需要稳定身份、来源 URL、版本历史、摘要、快照、审计时间或文件差异；
 - 盘点本机 Skills、支持的 Builders、生成构建、Agent 安装或关联项目；
-- 修复不完整或存在分歧的已登记 Agent 安装；
+- 在唯一的原生根目录初始化 Agent 安装，或修复不完整或存在分歧的已登记 Agent 安装；
 - 将已登记本机安装的路径迁到受支持根，或修复非共享旧根上的错误 Agent 身份；
 - 将旧版仓库内 Skill 同步状态迁移到仓库外。
 
