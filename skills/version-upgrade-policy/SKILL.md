@@ -81,7 +81,9 @@ These labels are examples, not universal positions. A date-based or channel-base
 
 For every bump, record the previous value, proposed value, selected impact, affected compatibility boundary, and evidence. Breaking changes require an old/new behavior example, affected consumers, and migration steps. A new component or format requires an explicit initial-release rule.
 
-CI should validate the project grammar, parse the version into its declared components, compare old and new values, enforce the one-step rule and lower-component resets, and require a changelog entry. Keep parsing and comparison in one shared implementation used by release tooling, catalogs, builders, and sync clients. Validate before any generated-file or publishing mutation.
+CI should validate the project grammar, parse the version into its declared components, compare old and new values, enforce the project’s declared successor and lower-component reset rules, and require a changelog entry. Keep parsing and comparison in one shared implementation used by release tooling, catalogs, builders, and sync clients. Validate before any generated-file or publishing mutation.
+
+Check one impact level per release. For example, a maintenance change from `1.2.3` to `1.2.5` is valid when the project permits skipped values at that level and invalid when the project requires the immediate successor.
 
 Tests should cover valid and invalid token forms, every component count supported by the project, numeric rollover, nonnumeric successor tables, separator and case rules, no-bump changes, each impact level, skipped or repeated increments, and failed validation preserving files and release state.
 
