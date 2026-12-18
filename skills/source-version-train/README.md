@@ -2,7 +2,7 @@
 
 Language: **English** | [中文](README.zh-CN.md)
 
-`source-version-train` carries a requirement branch through a version-scoped integration branch, a visible publication pull request, and a hidden release candidate, then calls packaging and publication before tagging the exact packaged commit. Every package the repository declares must exist before the tag and the default-branch merge; a repository with no package flow may merge without a tag. The Skill orchestrates source only: `build-pipeline-engineering` supplies packaging when it is available, and publication defaults to GitHub Actions Artifacts without naming other channels.
+`source-version-train` carries a requirement branch through a version-scoped integration branch, a visible publication pull request, and a hidden release candidate, then calls packaging and publication before tagging the exact packaged commit. Every package the repository declares must exist before the tag and the default-branch merge; a repository with no package flow may merge without a tag. It checks configurable PR gates, verifies build receipts and merge history, and supports local recovery before conditional cleanup. The Skill orchestrates source only: `build-pipeline-engineering` supplies packaging when it is available, and publication defaults to GitHub Actions Artifacts without naming other channels.
 
 ## How To Use It
 
@@ -16,6 +16,8 @@ Promote the approved code to publish_1.4.0 and finalize its source tag.
 ```
 
 The Skill resolves the default branch, holds requirement branches until a version is selected, checks PR readiness, and initializes every repository-owned version value from the selected target. Integration and publication branch names come only from the repository's `integration_template` and `publish_template`, which default to `dev_<version>` and `publish_<version>`; a repository may replace either template, and no separate prefix is applied.
+
+For 4.0, replace the old unconditional cleanup setting with separate pre-tag failure and verified-finalization switches. Move hidden refs to `refs/release-candidates/` and read merged requirements as `integrated`. Run `python3 scripts/code_release_train.py inventory --config .release/code-release-train.yml` from the Skill with a project config path. Use the [helper guide](references/code-train-contract.md#finalization-verification-helper) for diagnostics, local recovery, and cleanup. Cleanup deletes remote refs only after explicit authorization and verification.
 
 The operating procedure, gates, retry and recovery rules, and finalization verification live in [SKILL.md](SKILL.md). The branch, gate, packaging, publication, tag, and finalization requirements are in the [code train contract](references/code-train-contract.md). Neither is repeated here.
 

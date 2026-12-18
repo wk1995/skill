@@ -95,14 +95,14 @@ def fake_resolve_repo(explicit):
     return explicit or "acme/demo"
 
 
-def fake_list_branches(repo):
+def fake_list_branches(repo, prefixes):
     resolved_repos.append(repo)
     return ["feature/login"]
 
 
 module.resolve_repo = fake_resolve_repo
 module.list_branches = fake_list_branches
-module.inspect = lambda repo, branch: module.BranchStatus(
+module.inspect = lambda repo, branch, **options: module.BranchStatus(
     branch, "development", "-", "-", "-", ""
 )
 module.select(
