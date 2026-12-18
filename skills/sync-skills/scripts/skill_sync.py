@@ -489,7 +489,7 @@ def finish_mutation(
         state_dir = Path(args.state_dir).expanduser().resolve()
         if getattr(args, "prune_retired", False):
             result.update(prune_retired_installs(
-                state_dir, key, group, project_root=relationship_project_root(args),
+                state_dir, key, group, project_root=relationship_project_root(args), registry=registry,
             ))
             group["updated_at"] = now_iso()
             save_registry(state_dir, registry)
@@ -1125,6 +1125,7 @@ def rollback_agent_install(args: argparse.Namespace, registry: dict[str, Any], k
     adapters, roots = adapter_roots_for_project(args)
     location_id, target = registered_agent_install(group, agent_id, roots)
     validate_agent_target(agent_id, target, adapters, roots)
+    validate_install_state(Path(args.state_dir).expanduser().resolve(), target)
     project_root = relationship_project_root(args)
     if path_is_within(target, project_root) or path_is_within(project_root, target):
         raise SystemExit("Agent install must not overlap the portable project")
@@ -1724,19 +1725,31 @@ def create_retired_install_snapshot(
         raise
 
 
-def prune_retired_installs(
+def validate_install_state(state_dir: Path, target: Path) -> None:
+    if path_is_within(state_dir, target) or path_is_within(target, state_dir):
+        raise SystemExit("snapshot state and Agent install must not overlap")
+
+
+def plan_retired_installs(
     state_dir: Path, group_key: str, group: dict[str, Any],
-    project_root: Path | None = None,
-) -> dict[str, Any]:
-    """Delete orphaned retired installs after a snapshot; nothing else is removed."""
-    pruned: list[dict[str, Any]] = []
+    project_root: Path | None = None, *, registry: dict[str, Any] | None = None,
+    pending: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Preflight all removals, including a target about to be registered."""
+    active = [Path(path) for owner in (registry or {"groups": {group_key: group}})["groups"].values()
+              for path in [*owner.get("roles", {}).values(),
+                           *(loc["path"] for loc in owner.get("locations", {}).values())]]
+    if pending is not None:
+        active.append(pending)
     skipped: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
     # Classify every record before the first mutation, so a rejected record can
     # never leave an earlier one deleted without a report.
     for record in retired_install_records(group):
         path = Path(record["path"])
-        if retired_install_is_registered(group, path):
+        if retired_install_is_registered(group, path) or (
+            pending is not None and paths_refer_to_same_location(path, pending)
+        ):
             skipped.append({**record, "skip_reason": "registered-again"})
             continue
         if not (path.exists() or path.is_symlink()):
@@ -1752,7 +1765,24 @@ def prune_retired_installs(
             raise SystemExit(f"refusing to prune a retired path without SKILL.md: {path}")
         if read_skill_metadata(path).get("sync_id") != group_key:
             raise SystemExit(f"refusing to prune a retired path for another Skill identity: {path}")
+        validate_install_state(state_dir, path)
+        validate_install_directory(path)
+        if not SYNC_ID.fullmatch(record["agent_id"]) or not SYNC_ID.fullmatch(group_key):
+            raise SystemExit("invalid Agent snapshot group or Agent ID")
+        if any(path_is_within(path, other) or path_is_within(other, path)
+               for other in active + [Path(item["path"]) for item in candidates]):
+            raise SystemExit(f"retired install would overlap a managed or retired location: {path}")
         candidates.append(record)
+    return candidates, skipped
+
+
+def prune_retired_installs(
+    state_dir: Path, group_key: str, group: dict[str, Any],
+    project_root: Path | None = None, *, registry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Delete orphaned retired installs after a snapshot; nothing else is removed."""
+    candidates, skipped = plan_retired_installs(state_dir, group_key, group, project_root, registry=registry)
+    pruned: list[dict[str, Any]] = []
     for record in candidates:
         path = Path(record["path"])
         snapshot_id = create_retired_install_snapshot(
@@ -1811,6 +1841,7 @@ def command_link_location(args: argparse.Namespace) -> int:
     elif args.kind == "local":
         adapters, roots = adapter_roots_for_project(args)
         validate_agent_target(args.agent_id, path, adapters, roots)
+        validate_install_state(state_dir, path)
         if args.derived_from and not compatible_derived_from(args.agent_id, args.derived_from):
             raise SystemExit("derived_from must reference the same Agent build")
         location["agent_id"] = args.agent_id
@@ -1901,37 +1932,13 @@ def command_link_location(args: argparse.Namespace) -> int:
                 ):
                     location["derived_from"] = str(recorded["derived_from"])
                     break
-        try:
-            for location_id, recorded in sources:
-                if recorded.get("kind") == "local" and recorded.get("agent_id") and recorded.get("path"):
-                    rewritten_snapshot_ids.extend(rewrite_agent_install_snapshots(
-                        state_dir, key,
-                        old_agent=str(recorded["agent_id"]),
-                        new_agent=str(args.agent_id),
-                        old_path=Path(str(recorded["path"])),
-                        new_path=path,
-                        changes=snapshot_changes,
-                    ))
-                if location_id != args.location_id:
-                    retired.append(location_id)
-                elif recorded_path and not same_path:
-                    # The same location ID now manages another path. Record the
-                    # abandoned install so status can report it instead of
-                    # silently leaving a second discoverable copy behind.
-                    record_retired_install(
-                        group, location_id,
-                        str(recorded.get("agent_id") or args.agent_id),
-                        recorded_path, now_iso(),
-                    )
-        except BaseException as error:
-            if snapshot_changes:
-                try:
-                    restore_agent_install_snapshot_rewrites(snapshot_changes)
-                except OSError as restore_error:
-                    raise SystemExit(
-                        f"{error}; mutation rollback failed: {restore_error}"
-                    ) from error
-            raise
+        for location_id, recorded in sources:
+            if location_id != args.location_id:
+                retired.append(location_id)
+            elif args.kind == "local" and recorded.get("path"):
+                old = Path(recorded["path"])
+                if not paths_refer_to_same_location(path, old):
+                    record_retired_install(group, location_id, args.agent_id, old, now_iso())
         roles = group.get("roles")
         if args.kind == "local" and isinstance(roles, dict) and roles.get("local"):
             legacy_local = Path(str(roles["local"]))
@@ -1955,6 +1962,31 @@ def command_link_location(args: argparse.Namespace) -> int:
     for location_id in retired:
         locations.pop(location_id, None)
     drop_reregistered_retired_installs(group)
+    # Validate the resulting registry, including the newly retired path,
+    # before rewriting snapshots or persisting the replacement.
+    if getattr(args, "prune_retired", False):
+        plan_retired_installs(state_dir, key, group, relationship_project_root(args), registry=registry)
+    if replace:
+        try:
+            for location_id, recorded in sources:
+                if recorded.get("kind") == "local" and recorded.get("agent_id") and recorded.get("path"):
+                    rewritten_snapshot_ids.extend(rewrite_agent_install_snapshots(
+                        state_dir, key,
+                        old_agent=str(recorded["agent_id"]),
+                        new_agent=str(args.agent_id),
+                        old_path=Path(str(recorded["path"])),
+                        new_path=path,
+                        changes=snapshot_changes,
+                    ))
+        except BaseException as error:
+            if snapshot_changes:
+                try:
+                    restore_agent_install_snapshot_rewrites(snapshot_changes)
+                except OSError as restore_error:
+                    raise SystemExit(
+                        f"{error}; mutation rollback failed: {restore_error}"
+                    ) from error
+            raise
     registry["schema_version"] = max(2, int(registry.get("schema_version", 1)))
     operation_at = now_iso()
     group["updated_at"] = operation_at
@@ -2269,12 +2301,16 @@ def resolve_agent_install_target(
     if agent_install_candidates(group, agent_id, roots):
         return registered_agent_install(group, agent_id, roots)
     sync_id = group_id(key, group)
-    skill_name = portable_skill_name(project_root, sync_id) or group_name(key, group)
+    skill_name = portable_skill_name(project_root, sync_id)
+    if not skill_name or not SYNC_ID.fullmatch(skill_name):
+        raise SystemExit("automatic installation requires a unique portable Skill source")
     location_id, target = preferred_native_install(agent_id, skill_name, roots)
-    recorded = group.get("locations", {}).get(location_id)
-    if recorded is not None:
+    locations = group.get("locations", {})
+    recorded = locations.get(location_id)
+    if (recorded is not None or same_path_location_ids(locations, target, location_id)
+            or any(paths_refer_to_same_location(target, Path(path)) for path in group.get("roles", {}).values())):
         raise SystemExit(
-            f"location ID {location_id!r} is already registered; "
+            f"location ID {location_id!r} or its target is already registered; "
             "register the install explicitly with link-location first"
         )
     return location_id, target
@@ -2509,6 +2545,9 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
         group, key, args.agent, project, roots
     )
     validate_agent_target(args.agent, target, adapters, roots)
+    validate_install_state(state_dir, target)
+    if getattr(args, "prune_retired", False):
+        plan_retired_installs(state_dir, key, group, project, registry=registry, pending=target)
     validate_location_identity(registry, sync_id, target)
     if path_is_within(target, relationship_project_root(args)) or path_is_within(relationship_project_root(args), target):
         raise SystemExit("Agent install must not overlap the portable project")
@@ -2715,7 +2754,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     repair_install = subparsers.add_parser(
         "repair-agent-install",
-        help="Snapshot and reinstall a registered local Agent Skill from its trusted manifest v2 build.",
+        help="Repair a registered Agent install or initialize a unique native target from a trusted manifest v2 build.",
     )
     repair_install.add_argument("group", help="Existing sync ID, Skill name, or alias.")
     repair_install.add_argument("--agent", required=True, help="Supported Agent Builder ID.")

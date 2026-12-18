@@ -1168,6 +1168,89 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(result["status"], "reinstalled")
         self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
         self.assertFalse((install / "LOCAL.txt").exists())
+
+    def test_native_repair_refuses_conflicting_owners_before_any_change(self):
+        group = self.registry["groups"]["alpha"]
+        group["roles"].pop("local")
+        for kind, extra in (("external", {"source_id": "backup"}), ("project", {"project_id": "peer"}),
+                            ("local", {"agent_id": "different"})):
+            for replacement in (False, True):
+                with self.subTest(kind=kind, replacement=replacement):
+                    extra_file = self.target / "LOCAL.txt"
+                    if replacement:
+                        extra_file.write_text("preserve")
+                    group["locations"] = {"peer": {"kind": kind, "path": str(self.target), **extra}}
+                    self.save()
+                    before = (self.state / "registry.json").read_bytes()
+                    with self.assertRaisesRegex(SystemExit, "already registered"):
+                        self.repair()
+                    self.assertEqual(before, (self.state / "registry.json").read_bytes())
+                    self.assertEqual(extra_file.exists(), replacement)
+                    self.assertFalse(self.snapshot_names())
+                    extra_file.unlink(missing_ok=True)
+        group.pop("locations")
+        self.save()
+        for _ in range(2):
+            self.assertEqual(self.repair()[1]["status"], "already-current")
+        self.assertFalse(self.snapshot_names())
+
+    def test_native_repair_requires_unique_source_and_separate_state(self):
+        group = self.registry["groups"]["alpha"]
+        group["roles"].pop("local")
+        self.save()
+        duplicate = self.project / "skills/alias"
+        shutil.copytree(self.project / "skills/alpha", duplicate)
+        before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "unique portable"):
+            self.repair()
+        self.assertEqual(before, (self.state / "registry.json").read_bytes())
+        shutil.rmtree(duplicate)
+        for path in (self.local, self.target / "data"):
+            self.state = path
+            self.save()
+            for command in (("repair-agent-install", "alpha", "--agent", "codex"),
+                            ("link-location", "alpha", "--kind", "local", "--agent-id", "codex",
+                             "--location-id", "local:codex", "--path", str(self.target))):
+                before = (self.state / "registry.json").read_bytes()
+                with self.assertRaisesRegex(SystemExit, "state and Agent install"):
+                    self.run_cli(*command)
+                self.assertEqual(before, (self.state / "registry.json").read_bytes())
+                self.assertFalse(self.snapshot_names())
+
+    def test_prune_preflights_active_install_and_ancestors_before_registration(self):
+        group = self.registry["groups"]["alpha"]
+        group["roles"].pop("local")
+        for retired in (self.local, self.target / "inside"):
+            retired.mkdir(exist_ok=True)
+            shutil.copy2(self.target / "SKILL.md", retired / "SKILL.md")
+            group["retired_installs"] = [{"path": str(retired), "agent_id": "codex"}]
+            self.save()
+            before = (self.state / "registry.json").read_bytes()
+            for command in (("repair-agent-install", "alpha", "--agent", "codex", "--discard-local-changes"),
+                            ("link-location", "alpha", "--kind", "local", "--agent-id", "codex",
+                             "--location-id", "local:codex", "--path", str(self.target))):
+                with self.assertRaisesRegex(SystemExit, "overlap"):
+                    self.run_cli(*command, "--prune-retired")
+                self.assertTrue((self.target / "SKILL.md").exists())
+                self.assertTrue((retired / "SKILL.md").exists())
+                self.assertEqual(before, (self.state / "registry.json").read_bytes())
+                self.assertFalse(self.snapshot_names())
+            group["locations"] = {"local:codex": {"kind": "local", "agent_id": "codex", "path": str(self.target)}}
+            with self.assertRaisesRegex(SystemExit, "overlap"):
+                sync.prune_retired_installs(self.state, "alpha", group, self.project)
+            group.pop("locations")
+            (retired / "SKILL.md").unlink()
+            if retired != self.local:
+                retired.rmdir()
+        group["retired_installs"] = [{"path": str(self.target), "agent_id": "codex"}]
+        self.save()
+        for _ in range(2):
+            result = self.run_cli("repair-agent-install", "alpha", "--agent", "codex", "--prune-retired")[1]
+            self.assertEqual(result["status"], "already-current")
+            self.assertEqual(result["retired_paths"], [])
+            self.assertTrue(self.target.is_dir())
+            self.assertFalse(self.snapshot_names())
+
     def _write_shared_root_adapters(self):
         codex_adapter = self.project / "platforms/codex/adapter.json"
         codex_data = json.loads(codex_adapter.read_text())
@@ -1353,6 +1436,41 @@ class ReviewRegressions(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "multiple native install roots"):
             self.run_cli("repair-agent-install", "alpha", "--agent", "codex")
         self.assertEqual((self.state / "registry.json").read_bytes(), before)
+
+    def test_retarget_prune_validates_new_retirement_before_rewrite(self):
+        group = self.registry["groups"]["alpha"]
+        group["locations"] = {"local:codex": {"kind": "local", "agent_id": "codex",
+                                                "path": str(self.target)}}
+        self.save()
+        native = self.target.with_name("moved")
+        command = ("link-location", "alpha", "--location-id", "local:codex", "--kind", "local",
+                   "--agent-id", "codex", "--path", str(native), "--replace", "--prune-retired")
+        original = self.target / "SKILL.md"
+        data = original.read_bytes()
+        before = (self.state / "registry.json").read_bytes()
+        original.unlink()
+        with self.assertRaisesRegex(SystemExit, "without SKILL"):
+            self.run_cli(*command)
+        self.assertEqual(before, (self.state / "registry.json").read_bytes())
+        self.assertFalse(self.snapshot_names())
+        original.write_bytes(data)
+        for _ in range(2):
+            self.assertEqual(self.run_cli(*command)[0], 0)
+            self.assertFalse(self.target.exists())
+            self.assertEqual(len(self.snapshot_names()), 1)
+
+    def test_rollback_rejects_overlapping_state_before_snapshot(self):
+        (self.target / "new").write_text("change")
+        result = self.repair()[1]
+        original_state = self.state
+        self.state = self.target / "state"
+        shutil.copytree(original_state, self.state)
+        before = (self.state / "registry.json").read_bytes()
+        snapshots = self.snapshot_names()
+        with self.assertRaisesRegex(SystemExit, "state and Agent install"):
+            self.run_cli("rollback", "alpha", "--snapshot", result["snapshot"], "--roles", "local")
+        self.assertEqual(before, (self.state / "registry.json").read_bytes())
+        self.assertEqual(snapshots, self.snapshot_names())
 
     def test_shared_root_install_migrates_to_native_root(self):
         shared = self._write_shared_root_adapters()
