@@ -6,7 +6,8 @@ Language: **English** | [中文](README.zh-CN.md)
 review, fix, push, and repeat when a project-scoped Skill or policy applies, or
 a machine-wide policy lists that repository. `max_rounds` limits completed
 reviews; the independent `comment` switch controls PR comments. The Skill
-defines the workflow, not what a review must check.
+defines the review workflow. Full fixes require regression evidence and CI
+coverage. Commit attribution follows project policy.
 
 ## How To Use It
 
@@ -104,7 +105,9 @@ authenticated account belonging to the running AI agent/platform when posting;
 never impersonate the PR author or another account, and report when only the
 user's account was available. Commit attribution is not decided here: the
 `git-commit-message` policy and its preflight are the sole authority for commit
-prefixes, including when attribution is disabled.
+prefixes, including when attribution is disabled. If that Skill is unavailable,
+follow repository conventions and report the fallback. A failed required
+preflight blocks the commit. Partial fixes stop the loop before another review.
 
 ## Review Cycles And Stopping
 

@@ -1,9 +1,9 @@
 ---
 name: pr-review-loop
-description: Review a specific pull request. Run the fix, commit, push, and re-review loop when the authenticated account is the pull-request author and either a project-scoped policy or Skill applies or a machine-wide policy lists the pull-request repository. The independent comment switch controls PR comments; max_rounds controls review cycles, with zero allowing one read-only review. Every posted comment carries the platform and model marker. The fix loop has review-cycle and retry limits. Use for requests to review a named pull request or continue its review. Do not use for a local-only report, a request forbidding both comments and code changes, or pull-request administration.
+description: Review a specific pull request. Run the fix, commit, push, and re-review loop when the authenticated account is the pull-request author and either a project-scoped policy or Skill applies or a machine-wide policy lists the pull-request repository. The independent comment switch controls PR comments; max_rounds controls review cycles, with zero allowing one read-only review. Every posted comment carries the platform and model marker. Full fixes require regression evidence and CI coverage. Commit attribution follows project policy. The fix loop has review-cycle and retry limits. Use for requests to review a named pull request or continue its review. Do not use for a local-only report, a request forbidding both comments and code changes, or pull-request administration.
 metadata:
   sync_id: "pr-review-loop"
-  version: "1.1.0"
+  version: "2.0.0"
   urls:
     - type: repository
       value: https://github.com/wk1995/skill.git
@@ -223,7 +223,7 @@ honour it — report the limitation and offer an answer in the conversation.
 
 ## Attribution
 
-Every artifact this loop produces must identify the run that produced it.
+Resolve comment and commit attribution independently.
 
 | Artifact | Required marker |
 | --- | --- |
@@ -238,7 +238,8 @@ policy (machine configuration plus repository `.git-commit-message.json`) and
 its required preflight decide whether a commit carries an attribution prefix,
 which fields it uses, and whether the message is fixed or only checked. If that
 Skill is unavailable in a repository, follow the repository's own commit
-convention and record the missing authority in the round report. Never invent a
+convention and record the missing authority in the round report. This repository fallback applies only when the Skill is unavailable.
+If a required preflight fails, stop before committing. Never invent a
 commit marker, never claim that a `platform` field equals the policy's `Client`
 field, and never override `ai_prefix: false` with this Skill's comment marker.
 PR comments keep `[<platform>][<model>]` independently of the commit decision.
@@ -354,12 +355,14 @@ Fix-loop mode only. In this order:
    verification cannot pass, stop as blocked and report the state; do not claim
    a fix was delivered.
 4. **Commit and push only when there is a verified change.** Resolve commit
-   attribution through the `git-commit-message` policy preflight, do not
+   attribution through the `git-commit-message` policy preflight or the
+   repository fallback described in Attribution. Do not
    force-push, and confirm the new head landed on the PR. If nothing could be
    changed, do not manufacture an empty commit or push; stop and report the
    unresolved findings. If a push is blocked, preserve the local change and
    report its location and status.
-5. **Choose the next transition.** If any finding is not-fixed, stop as
+5. **Choose the next transition.** Count any finding marked partially fixed as not-fixed.
+   If any finding is not-fixed, stop as
    partially fixed or unfixable and report it. Otherwise, if the cycle count
    equals `max_rounds`, stop at the cap and identify the pushed head as not yet
    re-reviewed. If cycles remain, review the new base/head pair.

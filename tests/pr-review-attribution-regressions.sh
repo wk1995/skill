@@ -17,7 +17,7 @@ texts = {
 }
 
 frontmatter = texts["SKILL.md"].split("---", 2)[1]
-assert re.search(r'^  version: "1\.1\.0"$', frontmatter, re.MULTILINE), frontmatter
+assert re.search(r'^  version: "2\.0\.0"$', frontmatter, re.MULTILINE), frontmatter
 
 attribution = texts["SKILL.md"]
 assert "| Commit message | Follow the `git-commit-message` policy and its preflight" in attribution
@@ -42,8 +42,13 @@ for name in ("README.md", "README.zh-CN.md"):
         assert f"## {heading}" in body, (name, heading)
 
 changelog = (skill / "CHANGELOG.md").read_text(encoding="utf-8")
-assert "## [1.1.0] - 2026-12-15" in changelog
-assert "- Change-Type: feature" in changelog
+release = changelog.split("## [2.0.0] - ", 1)[1].split("\n## ", 1)[0]
+assert "- Change-Type: breaking" in release
+assert "- Migration:" in release and "- Breaking-Change:" in release
+assert "Every artifact this loop produces" not in attribution
+assert "partially fixed as not-fixed" in attribution
+assert "preflight fails, stop" in attribution
+assert "repository fallback" in attribution
 assert "sole authority" in changelog
 
 print("PASS: pr-review-loop attribution and regression contracts")
