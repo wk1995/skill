@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wk1995/skill/schemas/attempt-record.schema.json",
+  "title": "Source train durable attempt record v1",
+  "description": "Checkpoint stored outside the disposable candidate branch and runner so retries can restore the same candidate SHA, skip successful destinations, and stop on drift.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "repository",
+    "version",
+    "publication",
+    "default_baseline",
+    "adjustment_inputs",
+    "candidate_sha",
+    "build_input_digest",
+    "packages",
+    "destinations",
+    "recoverable_objects"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "repository": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "minLength": 1
+    },
+    "publication": {
+      "type": "object",
+      "required": [
+        "ref",
+        "sha"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "pattern": "^refs/heads/.+",
+          "minLength": 1
+        },
+        "sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "minLength": 1
+        }
+      }
+    },
+    "default_baseline": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "minLength": 1
+    },
+    "adjustment_inputs": {
+      "type": "object"
+    },
+    "candidate_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "minLength": 1
+    },
+    "build_input_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 1
+    },
+    "packages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "sha256",
+          "location"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "minLength": 1
+          },
+          "location": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "destinations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "status"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "enum": [
+              "success",
+              "failed",
+              "pending",
+              "uncertain",
+              "not-attempted"
+            ]
+          },
+          "receipt": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "enum": [
+                    "success",
+                    "uncertain"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "receipt"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "recoverable_objects": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "candidate_ref": {
+      "type": "string",
+      "pattern": "^refs/release-candidates/.+",
+      "minLength": 1
+    },
+    "finalization_ref": {
+      "type": "string",
+      "pattern": "^refs/heads/.+",
+      "minLength": 1
+    },
+    "tag": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

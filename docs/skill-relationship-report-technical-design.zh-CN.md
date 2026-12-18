@@ -135,7 +135,7 @@ adapter 的目录名必须等于 `id`，ID 必须为小写连字符形式并在�
 
 未来新增 resolver 类型时，通过 adapter schema 版本扩展统一解析器，不通过 Agent ID 分支实现。若某产品只能从配置文件发现路径，应新增受约束的 `config-file` resolver，明确允许读取的文件、字段格式和失败语义。
 
-同一个物理根可能由多个 Builder 声明。扫描器按规范路径与文件系统身份去重，只读一次，但在每个发现副本上保留全部 `agent_ids`。
+同一个物理根可能由多个 Builder 声明。扫描器按规范路径与文件系统身份去重，只读一次，但在每个发现副本上保留全部 `agent_ids`。只被一个 Builder 声明的根是该 Agent 的 native 根，被多个 Builder 声明的根是共享兼容根；安装优先使用 Agent 唯一的 native 根，共享根只作兼容兜底。
 
 ## 6. Registry v2 与旧数据兼容
 
@@ -227,7 +227,7 @@ v1 manifest 可用于展示历史 build，但因缺少稳定身份与 portable d
 4. 任意 build core 版本不等于 portable，增加 `agent-build-stale`。
 5. manifest 损坏、身份不一致或路径越界，增加 `agent-build-invalid`；无效 build 不计入 present。
 6. 本机 install 缺少 `sync_id`，在 install 和 Logical Skill 同时增加 `missing-sync-id`；registry 关联只允许继续展示，不能把状态提升为 `synced`。
-7. 本机 install 与同 Agent 可信 build digest 不同，增加 `agent-install-diverged`。
+7. 本机 install 与同 Agent 可信 build digest 不同，增加 `agent-install-diverged`。共享根副本先归属再比较：registry 登记了 `agent_id` 的副本只归属该 Agent；未登记副本归属到 digest 与其内容一致的可信构建所属 Builder；没有任何构建匹配时保留全部声明 Builder。
 8. portable 与显式项目 Copy 再计算 `missing-copy`、`version-diverged`、`content-diverged`、`project-only` 或 `unlinked-local`。
 
 显示主状态时按 PRD 优先级选择：安全/身份错误、构建无效、缺失身份、安装分歧、core/Agent 版本分歧、构建覆盖不全、portable 内容分歧、已同步。JSON 保留全部适用状态；Markdown 主表的“汇总状态”按优先级展示，问题章节保留完整诊断。
