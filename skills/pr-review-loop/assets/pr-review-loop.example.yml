@@ -1,0 +1,29 @@
+# For a project Skill, copy beside its SKILL.md as pr-review-loop.yml.
+# In this repository: <project-root>/skills/pr-review-loop/pr-review-loop.yml.
+# Add that exact path to the project's .gitignore by default. Remove the ignore
+# rule and commit the file if the user wants project-wide shared settings.
+# Do not bundle or sync either form into a general Agent install.
+# An existing <project-root>/.pr-review-loop.yml on the PR base is a fallback.
+# Project scope applies to its own repository automatically.
+# A project Skill with no adjacent policy does not inherit the shared machine policy.
+# PR changes to a tracked policy do not govern that same PR's review.
+#
+# Every Agent platform reads one shared machine policy:
+#   $XDG_STATE_HOME/skill/pr-review-loop.yml
+#   $HOME/.local/state/skill/pr-review-loop.yml (when XDG_STATE_HOME is unset)
+# Do not create a new machine policy beside an installed Skill. A pre-1.0.0
+# adjacent file is copied there once when the shared file is absent and all
+# legacy copies match.
+
+# Independent PR comment switch. Only true enables comments. Machine-wide
+# policies use the separate pr-review-loop.machine.example.yml template.
+comment: false
+
+# Completed review cycles. 0 = one read-only review, 1 = one review and its
+# possible fix, 10 = at most ten reviews. A final pushed fix is not automatically
+# considered re-reviewed. This setting does not enable PR comments.
+max_rounds: 10
+
+# Further attempts after a review could not run; failed attempts do not count
+# toward max_rounds or imply a passing review.
+review_retries: 3

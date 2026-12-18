@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
+from skill_provenance import ignored_input, input_digest, modes_match, output_modes
+
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -88,23 +90,43 @@ def normalized_absolute(path: Path) -> str:
     return str(PurePosixPath(value))
 
 
-def should_ignore(path: Path, root: Path, portable: bool) -> bool:
+def is_local_review_policy(path: Path, root: Path, sync_id: str | None = None) -> bool:
+    if path.parent != root or path.name != "pr-review-loop.yml":
+        return False
+    if sync_id is None:
+        skill_file = root / "SKILL.md"
+        if skill_file.is_file():
+            frontmatter = re.match(
+                r"^---\n(.*?)\n---(?:\n|$)",
+                skill_file.read_text(encoding="utf-8").lstrip("\ufeff"),
+                re.DOTALL,
+            )
+            if frontmatter is not None:
+                sync_id = match_yaml_scalar(frontmatter.group(1), "sync_id")
+        if sync_id is None and root.name == "pr-review-loop":
+            sync_id = "pr-review-loop"
+    return sync_id == "pr-review-loop"
+
+
+def should_ignore(path: Path, root: Path, portable: bool, sync_id: str | None = None,
+                  include_local_policy: bool = False) -> bool:
     relative = path.relative_to(root)
-    if any(part in IGNORED_DIRECTORY_NAMES for part in relative.parts[:-1]):
+    if not include_local_policy and is_local_review_policy(path, root, sync_id):
         return True
     if portable and relative.parts and relative.parts[0] == "agent-builds":
         return True
-    return path.name in IGNORED_FILE_NAMES or path.suffix in BYTECODE_SUFFIXES
+    return ignored_input(relative)
 
 
-def digest_tree(root: Path, *, portable: bool = False) -> str:
+def digest_tree(root: Path, *, portable: bool = False, sync_id: str | None = None,
+                include_local_policy: bool = False) -> str:
     if not root.is_dir():
         raise RelationshipError(f"cannot digest a missing directory: {root}")
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
             raise RelationshipError(f"Skill tree contains a symbolic link: {path}")
-        if not path.is_file() or should_ignore(path, root, portable):
+        if not path.is_file() or should_ignore(path, root, portable, sync_id, include_local_policy):
             continue
         relative = path.relative_to(root).as_posix().encode("utf-8")
         digest.update(len(relative).to_bytes(4, "big"))
@@ -115,17 +137,14 @@ def digest_tree(root: Path, *, portable: bool = False) -> str:
     return digest.hexdigest()
 
 
-def execution_modes(root: Path) -> dict[str, int]:
+def execution_modes(root: Path, *, sync_id: str | None = None) -> dict[str, int]:
     """Compare file execute bits without changing the manifest-v2 byte digest."""
-    if not root.is_dir():
-        raise RelationshipError(f"cannot inspect permissions of a missing directory: {root}")
-    modes: dict[str, int] = {}
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink():
-            raise RelationshipError(f"Skill tree contains a symbolic link: {path}")
-        if path.is_file() and not should_ignore(path, root, portable=False):
-            modes[path.relative_to(root).as_posix()] = stat.S_IMODE(path.stat().st_mode) & 0o111
-    return modes
+    if sync_id is None and is_local_review_policy(root / "pr-review-loop.yml", root):
+        sync_id = "pr-review-loop"
+    try:
+        return output_modes(root, sync_id)
+    except ValueError as error:
+        raise RelationshipError(str(error)) from error
 
 
 def match_yaml_scalar(text: str, key: str) -> str | None:
@@ -155,7 +174,7 @@ def read_skill(path: Path, *, portable: bool = False) -> dict[str, Any]:
         raise RelationshipError(f"missing or invalid metadata.version: {skill_file}")
     if sync_id is not None and AGENT_ID.fullmatch(sync_id) is None:
         raise RelationshipError(f"invalid metadata.sync_id: {skill_file}")
-    digest = digest_tree(path, portable=portable)
+    digest = digest_tree(path, portable=portable, sync_id=sync_id)
     after = skill_file.stat()
     unstable = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
         after.st_dev,
@@ -183,6 +202,8 @@ def validate_resolver(resolver: Any, label: str, environment: dict[str, str]) ->
         raw_path = resolver.get("path")
         if not isinstance(raw_path, str) or not raw_path:
             raise RelationshipError(f"{label}.path must be a non-empty string")
+        if "\\" in raw_path:
+            raise RelationshipError(f"{label}.path must use '/' path separators")
         relative = PurePosixPath(raw_path)
         if relative.is_absolute() or ".." in relative.parts or raw_path == ".":
             raise RelationshipError(f"{label}.path must be a safe home-relative path")
@@ -192,7 +213,7 @@ def validate_resolver(resolver: Any, label: str, environment: dict[str, str]) ->
         result = Path(home).joinpath(*relative.parts).absolute()
         return f"home-relative:{raw_path}", normalized_absolute(result), "resolved" if result.exists() else "missing-root"
     if resolver_type == "env":
-        if not set(resolver).issubset({"type", "name", "required"}):
+        if not set(resolver).issubset({"type", "name", "required", "path", "default_home"}):
             raise RelationshipError(f"{label} has unsupported fields")
         name = resolver.get("name")
         if not isinstance(name, str) or ENV_NAME.fullmatch(name) is None:
@@ -200,15 +221,49 @@ def validate_resolver(resolver: Any, label: str, environment: dict[str, str]) ->
         required = resolver.get("required", False)
         if not isinstance(required, bool):
             raise RelationshipError(f"{label}.required must be boolean")
+        relative = None
+        if "path" in resolver:
+            raw_relative = resolver.get("path")
+            if not isinstance(raw_relative, str) or not raw_relative:
+                raise RelationshipError(f"{label}.path must be a non-empty string")
+            if "\\" in raw_relative:
+                raise RelationshipError(f"{label}.path must use '/' path separators")
+            candidate = PurePosixPath(raw_relative)
+            if candidate.is_absolute() or ".." in candidate.parts or raw_relative == ".":
+                raise RelationshipError(f"{label}.path must be a safe relative path")
+            relative = candidate
+        default_home = None
+        if "default_home" in resolver:
+            default_home = resolver.get("default_home")
+            if not isinstance(default_home, str) or not default_home:
+                raise RelationshipError(f"{label}.default_home must be a non-empty string")
+            if "\\" in default_home:
+                raise RelationshipError(f"{label}.default_home must use '/' path separators")
+            candidate = PurePosixPath(default_home)
+            if candidate.is_absolute() or ".." in candidate.parts or default_home == ".":
+                raise RelationshipError(f"{label}.default_home must be a safe home-relative path")
+            if required:
+                raise RelationshipError(f"{label} cannot combine required env with default_home")
         raw_path = environment.get(name)
         if not raw_path:
             if required:
                 raise RelationshipError(f"required adapter root environment variable is not set: {name}")
+            if default_home is not None:
+                home = environment.get("HOME")
+                if not home or not Path(home).is_absolute():
+                    raise RelationshipError("HOME must be an absolute path to resolve adapter roots")
+                result = Path(home).joinpath(*PurePosixPath(default_home).parts).absolute()
+                return f"home-relative:{default_home}", normalized_absolute(result), (
+                    "resolved" if result.exists() else "missing-root"
+                )
             return f"env:{name}", None, "unresolved-root"
         path = Path(raw_path).expanduser()
         if not path.is_absolute():
             raise RelationshipError(f"adapter root environment variable must be absolute: {name}")
-        return f"env:{name}", normalized_absolute(path), "resolved" if path.exists() else "missing-root"
+        if relative is not None:
+            path = path.joinpath(*relative.parts)
+        resolver_name = f"env:{name}/{relative.as_posix()}" if relative is not None else f"env:{name}"
+        return resolver_name, normalized_absolute(path), "resolved" if path.exists() else "missing-root"
     raise RelationshipError(f"{label}.type must be 'home-relative' or 'env'")
 
 
@@ -415,6 +470,9 @@ def read_builds(
                 actual_digest = digest_tree(skill_path)
                 if actual_digest != record["output_digest"]:
                     raise RelationshipError(f"skills[{index}] output digest does not match the build directory")
+                if "output_modes" in record:
+                    if not modes_match(record["output_modes"], execution_modes(skill_path, sync_id=sync_id)):
+                        raise RelationshipError(f"skills[{index}] executable modes do not match the build directory")
                 built_metadata = read_skill(skill_path)
                 if built_metadata.get("name") != record["name"]:
                     raise RelationshipError(f"skills[{index}] name does not match the build directory")
@@ -434,7 +492,17 @@ def read_builds(
                     "output_digest": record["output_digest"],
                     "path": normalized_absolute(skill_path),
                     "manifest_path": normalized_absolute(manifest_path),
+                    "rebuild_required": "input_digest" not in record or "output_modes" not in record,
                 }
+                if "input_digest" in record:
+                    value = record["input_digest"]
+                    if not isinstance(value, str) or DIGEST.fullmatch(value) is None:
+                        raise RelationshipError(f"skills[{index}].input_digest must be a SHA-256 digest")
+                    accepted[sync_id]["input_digest"] = value
+                    portable = project_root / "skills" / record["name"]
+                    if portable.is_dir():
+                        accepted[sync_id]["current_input_digest"] = input_digest(
+                            portable, project_root / "platforms" / agent_id, sync_id)
             for sync_id, cell in accepted.items():
                 by_sync_id.setdefault(sync_id, {})[agent_id] = cell
             sources.append({"kind": "agent-build", "id": agent_id, "path": normalized_absolute(output), "status": "scanned", "skill_count": len(skills)})
@@ -821,6 +889,7 @@ def build_report(
                       path=copy["path"])
         if not sync_id and registry_match and registry_match[0] in logical and not conflict_ids:
             sync_id = registry_match[0]
+            copy["digest"] = digest_tree(Path(copy["path"]), sync_id=sync_id)
         if sync_id in logical and not conflict_ids:
             entry = logical[sync_id]
             for agent_id in copy["agent_ids"]:
@@ -889,6 +958,11 @@ def build_report(
                     statuses.add("agent-build-stale")
                 if portable and cell["core_version"] != portable["core_version"]:
                     statuses.add("agent-build-stale")
+                if ("current_input_digest" in cell
+                        and cell.get("input_digest") != cell["current_input_digest"]):
+                    statuses.add("agent-build-stale")
+                if cell.get("rebuild_required"):
+                    statuses.add("agent-build-stale")
             build_cells[agent_id] = cell
         if not present_builds:
             statuses.add("agent-build-missing")
@@ -915,7 +989,8 @@ def build_report(
                 statuses.add("agent-build-missing" if not present_builds else "agent-build-partial")
                 install_statuses.add("agent-build-missing")
             elif (build["output_digest"] != local["digest"]
-                  or execution_modes(Path(build["path"])) != execution_modes(Path(local["path"]))):
+                  or execution_modes(Path(build["path"]), sync_id=sync_id)
+                  != execution_modes(Path(local["path"]), sync_id=sync_id)):
                 statuses.add("agent-install-diverged")
                 install_statuses.add("agent-install-diverged")
             if local["unstable"]:

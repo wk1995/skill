@@ -9,18 +9,43 @@ permissions:
   contents: read
 
 jobs:
+  provenance:
+    uses: ./.github/workflows/skill-provenance.yml
+
   sync-and-validate:
     name: skill-catalog
+    needs: provenance
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
+      - name: Require both provenance platforms to pass
+        env:
+          PROVENANCE_RESULT: ${{ needs.provenance.result }}
+        run: |
+          if [[ "$PROVENANCE_RESULT" != "success" ]]; then
+            echo "::error::Skill provenance regressions did not pass on every platform: $PROVENANCE_RESULT"
+            exit 1
+          fi
+
       - name: Check out the pull request branch
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Validate version changes before generating catalogs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/version_guard.py --base "$BASE_SHA"
+
+      - name: Check email Skill PR commit privacy
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/email_pr_privacy.py --base "$BASE_SHA" --head "$HEAD_SHA"
 
       - name: Generate Skills catalogs
         run: python3 scripts/skill_catalog.py --write
@@ -56,6 +81,11 @@ jobs:
           git remote set-url origin "https://x-access-token:${CATALOG_TOKEN}@github.com/${REPOSITORY}.git"
           git push origin "HEAD:${HEAD_REF}"
           echo "updated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node for web workbench contract tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Validate Skill structure, documentation, and catalogs
         env:

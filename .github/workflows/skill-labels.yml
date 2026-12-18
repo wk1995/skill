@@ -1,0 +1,124 @@
+name: Skill issue labels
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.apply && 'Apply Skill label changes' || 'Skill issue labels' }}
+
+on:
+  push:
+    branches:
+      - '**'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Apply the planned changes instead of printing them
+        type: boolean
+        default: false
+      prune:
+        description: Delete labels whose Skill no longer exists
+        type: boolean
+        default: false
+      normalize:
+        description: Rewrite color and description drift on managed labels
+        type: boolean
+        default: false
+      base:
+        description: Commit before the change, used to detect Skill renames
+        type: string
+        required: false
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+
+jobs:
+  sync:
+    name: sync-skill-labels
+    if: >-
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && !inputs.apply)
+    concurrency:
+      group: skill-issue-labels
+      queue: max
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the exact pushed revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Plan or apply label changes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_APPLY: ${{ inputs.apply }}
+          INPUT_PRUNE: ${{ inputs.prune }}
+          INPUT_NORMALIZE: ${{ inputs.normalize }}
+          INPUT_BASE: ${{ inputs.base }}
+        run: |
+          set -euo pipefail
+          args=()
+
+          base="${INPUT_BASE:-}"
+          if [[ "$EVENT_NAME" == "push" || "${INPUT_APPLY:-false}" == "true" ]]; then
+            if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+              echo '::error::Label changes require the default branch.' >&2
+              exit 1
+            fi
+            head=$(git rev-parse HEAD)
+            current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$DEFAULT_BRANCH" --jq '.object.sha')
+            if [[ "$head" != "$current" ]]; then
+              echo '::error::This run does not contain the current default branch revision.' >&2
+              exit 1
+            fi
+            args+=(--apply)
+          fi
+          if [[ -z "$base" && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            # Only successful applies count as checkpoints. A manual apply can
+            # checkpoint a transition that required operator intervention.
+            for page in {1..10}; do
+              base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/skill-labels.yml/runs" \
+                --method GET -f branch="$DEFAULT_BRANCH" -f status=success -F per_page=100 -F page="$page" \
+                --jq '(.workflow_runs | map(select(.event == "push" or
+                  (.event == "workflow_dispatch" and .display_title == "Apply Skill label changes"))) | .[0].head_sha)
+                  // (if (.workflow_runs | length) == 100 then "next" else "" end)')
+              [[ "$base" == "next" ]] || break
+            done
+            if [[ "$base" == "next" ]]; then
+              echo '::error::No successful apply was found within the workflow history available from GitHub.' >&2
+              exit 1
+            fi
+            if [[ -z "$base" ]]; then
+              base=$(git log -1 --first-parent --diff-filter=A --format=%P HEAD -- .github/workflows/skill-labels.yml)
+              base="${base%% *}"
+            fi
+          fi
+          if [[ -n "$base" ]]; then
+            base=$(git rev-parse --verify --end-of-options "${base}^{commit}")
+            if ! git merge-base --is-ancestor "$base" HEAD; then
+              echo '::error::The label reconciliation base must be an ancestor of HEAD.' >&2
+              exit 1
+            fi
+            args+=(--base "$base")
+          fi
+          if [[ "${INPUT_PRUNE:-false}" == "true" ]]; then
+            args+=(--prune)
+          fi
+          if [[ "${INPUT_NORMALIZE:-false}" == "true" ]]; then
+            args+=(--normalize)
+          fi
+
+          python3 scripts/skill_labels.py "${args[@]}" > "$RUNNER_TEMP/skill-labels.txt"
+
+      - name: Publish the plan
+        if: always()
+        run: |
+          {
+            echo '### Skill issue labels'
+            echo ''
+            echo '```text'
+            cat "$RUNNER_TEMP/skill-labels.txt" 2>/dev/null || echo 'no plan was produced'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
