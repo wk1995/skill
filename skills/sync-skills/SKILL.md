@@ -1,9 +1,9 @@
 ---
 name: sync-skills
-description: Use when linking, converting, synchronizing, inventorying, reporting, repairing Agent installs with source provenance and build freshness checks, versioning, auditing, or rolling back Skill copies across repository, project, machine-wide, or explicit external locations.
+description: Use when linking, converting, synchronizing, inventorying, generating offline HTML, Markdown and JSON reports, initializing native or repairing existing Agent installs with source provenance and build freshness checks, versioning, auditing, or rolling back Skill copies across repository, project, machine-wide, or explicit external locations.
 metadata:
   sync_id: "sync-skills"
-  version: "0.6.0"
+  version: "0.8.0"
   urls:
     - type: repository
       value: https://github.com/wk1995/skill.git
@@ -37,6 +37,7 @@ Use this skill to keep equivalent Skill directories connected across this reposi
 4. Use `scripts/skill_sync.py` for deterministic operations whenever copying, snapshotting, status checking, or rollback is needed.
 5. Keep runtime state outside the repository. The default is an XDG state directory isolated by checkout; migrate a legacy `.skill-sync/` directory before its tracked files are removed.
 6. Read [references/sync-model.md](references/sync-model.md) before repairing an Agent install or interpreting relationship-report statuses.
+7. For a request to synchronize all current repository Skills to this machine, follow the repository-to-machine workflow in that reference. Resolve build coverage and installation scope separately; an inventory command does not generate missing builds.
 
 ## Location Roles
 
@@ -123,8 +124,17 @@ Generate the machine-local relationship report using every supported Builder dec
 
 ```bash
 python skills/sync-skills/scripts/skill_sync.py relationships
+python skills/sync-skills/scripts/skill_sync.py relationships --format html
 python skills/sync-skills/scripts/skill_sync.py relationships --project app-a=/projects/app-a/skills --strict
 ```
+
+The default `--format all` writes JSON, Markdown, and a standalone HTML view.
+Use `--format html` for the browser view alone; `--format both` retains JSON plus
+Markdown. Open the returned `report_paths.html` for viewing. HTML supports local
+search, an abnormal-Skill filter, and expandable provenance; it loads no remote
+assets. Without JavaScript all records remain readable. The page is a snapshot:
+rerun `relationships` to refresh it. Explicit format selection updates only the
+selected files, so other previously generated formats may show an older snapshot.
 
 Register another project or a local Agent installation explicitly:
 
@@ -144,6 +154,8 @@ python skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id
   --agent workbuddy
 ```
 
+Local roots are classified before installation: a root declared by one Builder is that Agent's native root, while a root shared by several Builders (such as `~/.agents/skills`) is a compatibility fallback because one physical directory can hold only one Agent build variant. `repair-agent-install` initializes an unregistered install into the Agent's unique resolved native root; multiple native roots or shared-only roots fail closed and require an explicit `link-location` first. Existing shared-root registrations remain valid; migrate one with `link-location --replace` to the native path followed by `repair-agent-install --prune-retired`.
+
 Remove a named registry location without touching its files:
 
 ```bash
@@ -161,7 +173,7 @@ python skills/sync-skills/scripts/skill_sync.py link-location my-skill-id \
 
 `link-location` and `repair-agent-install` report `retired_paths` and `orphaned_installs`; `status` reports the same and is not clean while an orphaned install exists. Without `--prune-retired` nothing is deleted. With it, each orphan is snapshotted under `snapshots/<sync-id>/` and removed only when its `SKILL.md` carries this group's `metadata.sync_id`; a copy for another identity, a symlink, or a path without `SKILL.md` stops the prune. Re-registering a retired path forgets the record instead of deleting the directory. `relationships` also lists orphans and `--strict` treats them as non-clean.
 
-Repair an already registered Agent installation from a trusted manifest-v2 build. Diverged local content is preserved unless replacement is explicitly authorized; authorized replacement is still snapshotted first:
+Repair a registered Agent installation, or initialize an unregistered one into the Agent's unique native root, from a trusted manifest-v2 build. Diverged local content is preserved unless replacement is explicitly authorized; authorized replacement is still snapshotted first:
 
 ```bash
 python scripts/agent_build.py codex --force
@@ -177,6 +189,7 @@ python skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id
 - Preserve each Skill as a directory tree. Copy `SKILL.md`, `agent-builds/`, `scripts/`, `references/`, `assets/`, `extensions.yaml`, `src/`, and `tests/` when present. Platform-specific materialized files belong in build artifacts, not the portable source tree.
 - Discover supported AI Agent Builders from adapter manifests, never from a fixed Agent list or from whichever `dist/` directories happen to exist. Resolve local inventory roots from each adapter, plus explicit overrides.
 - Compare a portable source to its manifest-v2 Agent build, then compare a local installation only to the build for the same Agent. Different Agents may legitimately have different output digests.
+- Classify local roots per Agent: a root declared by one Builder is native; a root shared by several Builders is a compatibility fallback. Prefer the unique resolved native root for new installs, keep existing shared-root registrations valid, and require `link-location` when multiple native roots or only shared roots exist.
 - Treat an Agent installation without `metadata.sync_id` as registered but incomplete only when the registry already identifies the path. Snapshot and reinstall the complete build; do not declare a hand-edited frontmatter field to be a repair.
 - Reject repair or Agent snapshot rollback when the current installation declares a different non-empty sync ID, even when discarding local changes is authorized. All role registration and overwrite commands must check paths against every registered role and location before mutation.
 - Treat missing adapter root information as a blocking error for installation protection; a read-only inventory may continue with diagnostics for other valid adapters.
@@ -193,7 +206,7 @@ python skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id
 - If versions are equal but digests differ, use normal conflict handling and require an explicit source unless only one linked role changed since the previous snapshot.
 - If two or more copies changed since the previous snapshot and no source was specified, stop and report the conflict instead of choosing silently.
 - Keep the immutable sync-group identity in `metadata.sync_id` and the logical Skill version in `metadata.version` in `SKILL.md`. New Skills must define a stable sync ID that does not change with `metadata.name`; `rename --to` is reserved for migrating legacy name-keyed registry entries and cannot change an existing stable ID.
-- Use this Skill's own sync ID as `sync-skills` and its version as `0.4.0`.
+- Use this Skill's own sync ID as `sync-skills` and its version as `0.8.0`.
 - Store registry and snapshot runtime state outside the repository. By default, use `$XDG_STATE_HOME/sync-skills/<checkout-id>/`, or `$HOME/.local/state/sync-skills/<checkout-id>/` when `XDG_STATE_HOME` is unset. Treat repository-local `.skill-sync/` as legacy migration input only.
 - Legacy registries keyed by a Skill name remain readable; run `rename <old-reference> --to <sync-id> --name <new-name>` to migrate the group and its snapshots before linking a renamed Skill.
 - Record Skill addresses in the registry: `skill_urls` for canonical repository/documentation/registry/source URLs, and `role_urls` for role-specific remote/source URLs.
@@ -230,7 +243,7 @@ For sync work, report:
 - conflicts, trust concerns, or invalid paths;
 - rollback command for the created snapshot.
 
-For relationship inventory, write `skill-relationships.json` and `skill-relationships.md` only under the external state directory (or another validated repository-external output directory). Show dynamic Builder columns, complete absolute paths, related projects, unlinked local Skills, build/install derivation, all applicable statuses, and `report_status: stale` when a completed mutation could not refresh the previous report.
+For relationship inventory, write `skill-relationships.json`, `skill-relationships.md`, and `skill-relationships.html` only under the external state directory (or another validated repository-external output directory). Show dynamic Builder columns, complete absolute paths, related projects, unlinked local Skills, build/install derivation, all applicable statuses, and `report_status: stale` when a completed mutation could not refresh the previous report. HTML must escape inventory data as text, retain every same-Agent installation even when its build is missing, and use the same protected, private, transactional report writer. Completed mutations refresh all three default outputs; report-only retries do the same.
 
 Report and lock writes must remain outside Skill inputs. Repeated local roots are deduplicated by filesystem identity. Conflicting external/project identities and duplicate sync IDs within a related project are reported without associating those copies. An installation without a trusted same-Agent build is `agent-build-missing`, never `synced`.
 

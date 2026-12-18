@@ -208,6 +208,7 @@ Agent 构建不是普通同步 Copy：同一个 Agent Build Copy 仍归属于对
 - 每个有效 adapter 清单至少记录 `id`、`version`、`artifact_version`、`skills_path`，并通过 `local_skill_roots` 或等价的 adapter resolver 声明该 Builder 的本机 Skill 安装目录；目录名必须与 `id` 相同，`id` 在项目内唯一。
 - adapter 中的本机目录声明必须使用用户主目录、环境变量或产品配置解析规则，不得把某台机器的用户名或绝对路径提交到仓库；解析后的绝对路径只写入本机派生报告。
 - 本机 Inventory Roots 默认等于所有受支持 Builder 的 `local_skill_roots` 并集。`--local-root AGENT=PATH` 只用于覆盖无法自动解析的安装位置或补充非标准安装，不取代 adapter 驱动的默认发现。
+- 只被一个 Builder 声明的物理根是该 Agent 的 native 根；被多个 Builder 声明的物理根（如 `~/.agents/skills`）是共享兼容根，只能承载一种 Agent 构建变体。新安装优先使用 Agent 唯一的已解析 native 根，共享根只作兼容兜底；未登记安装时 `repair-agent-install` 自动安装到 `<native-root>/<skill-name>`，存在多个 native 根或仅有共享根时必须先用 `link-location` 显式指定。
 - 关系报告把这些清单派生为项目级 `agent_builders` 列表；例如当前项目会得到 `codex`、`workbuddy`。将来新增 `platforms/claude/adapter.json` 后，下一次生成报告会自动出现 `claude`，不需要修改关系报告代码或注册中心。
 - `.agent-build.json` 只记录“实际上构建了什么”，不能反向声明“项目支持什么”。因此即使 `dist/workbuddy` 不存在，WorkBuddy 仍是已支持但尚未生成产物的 Builder。
 - 关联项目可以在本机外置 registry 中显式登记 `adapter_root`。能读取时展示其 Builder 列表；无法读取或未登记时标记 `unknown`，不影响当前项目报告生成。
@@ -261,6 +262,7 @@ Portable Source Copy
 
 - Portable Source Copy 与 Agent Build Copy 通过 build manifest 中记录的 `sync_id`、core 版本、portable source digest、adapter ID、adapter 版本和 artifact 版本核对。
 - Local Installed Copy 只与同一 `agent_id` 的 Agent Build Copy 比较版本和规范化内容 digest。不得把它的原始目录 digest 直接与 Portable Source Copy 比较，因为 Agent overlay、安装布局和 Agent 专属文件会产生合法差异。
+- 共享根（同一物理目录被多个 Builder 声明）中的副本只能承载一种 Agent 构建变体：已登记到 registry 的副本按登记的 `agent_id` 归属；未登记的副本归属到其内容 digest 与可信构建一致的一个或多个 Builder；若没有任何构建匹配，则保留全部声明 Builder，以便报告真实的本机修改分歧。
 - registry 中的本机位置必须记录 `agent_id` 和派生来源，例如 `derived_from: build:codex`；旧 registry 缺少该字段时，可根据已登记角色与受支持 Builder 的安装根目录生成待确认的内存映射，不静默持久化猜测结果。
 - 本机副本缺少 `metadata.sync_id` 时标记 `missing-sync-id`。若 registry 已将该绝对路径登记到一个 Logical Skill，可继续展示为“已登记但身份不完整”，但不得仅凭名称为未登记路径建立新关系。
 - 存在可信且有效的同 Agent 构建产物时，建议修复流程为：快照本机安装副本、重新构建、从该 Agent 构建产物原子安装、验证 `sync_id` / core 版本 / digest、刷新 registry 与关系报告。

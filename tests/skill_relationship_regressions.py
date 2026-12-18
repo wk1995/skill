@@ -1169,6 +1169,347 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
         self.assertFalse((install / "LOCAL.txt").exists())
 
+    def test_native_repair_refuses_conflicting_owners_before_any_change(self):
+        group = self.registry["groups"]["alpha"]
+        group["roles"].pop("local")
+        for kind, extra in (("external", {"source_id": "backup"}), ("project", {"project_id": "peer"}),
+                            ("local", {"agent_id": "different"})):
+            for replacement in (False, True):
+                with self.subTest(kind=kind, replacement=replacement):
+                    extra_file = self.target / "LOCAL.txt"
+                    if replacement:
+                        extra_file.write_text("preserve")
+                    group["locations"] = {"peer": {"kind": kind, "path": str(self.target), **extra}}
+                    self.save()
+                    before = (self.state / "registry.json").read_bytes()
+                    with self.assertRaisesRegex(SystemExit, "already registered"):
+                        self.repair()
+                    self.assertEqual(before, (self.state / "registry.json").read_bytes())
+                    self.assertEqual(extra_file.exists(), replacement)
+                    self.assertFalse(self.snapshot_names())
+                    extra_file.unlink(missing_ok=True)
+        group.pop("locations")
+        self.save()
+        for _ in range(2):
+            self.assertEqual(self.repair()[1]["status"], "already-current")
+        self.assertFalse(self.snapshot_names())
+
+    def test_native_repair_requires_unique_source_and_separate_state(self):
+        group = self.registry["groups"]["alpha"]
+        group["roles"].pop("local")
+        self.save()
+        duplicate = self.project / "skills/alias"
+        shutil.copytree(self.project / "skills/alpha", duplicate)
+        before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "unique portable"):
+            self.repair()
+        self.assertEqual(before, (self.state / "registry.json").read_bytes())
+        shutil.rmtree(duplicate)
+        for path in (self.local, self.target / "data"):
+            self.state = path
+            self.save()
+            for command in (("repair-agent-install", "alpha", "--agent", "codex"),
+                            ("link-location", "alpha", "--kind", "local", "--agent-id", "codex",
+                             "--location-id", "local:codex", "--path", str(self.target))):
+                before = (self.state / "registry.json").read_bytes()
+                with self.assertRaisesRegex(SystemExit, "state and Agent install"):
+                    self.run_cli(*command)
+                self.assertEqual(before, (self.state / "registry.json").read_bytes())
+                self.assertFalse(self.snapshot_names())
+
+    def test_prune_preflights_active_install_and_ancestors_before_registration(self):
+        group = self.registry["groups"]["alpha"]
+        group["roles"].pop("local")
+        for retired in (self.local, self.target / "inside"):
+            retired.mkdir(exist_ok=True)
+            shutil.copy2(self.target / "SKILL.md", retired / "SKILL.md")
+            group["retired_installs"] = [{"path": str(retired), "agent_id": "codex"}]
+            self.save()
+            before = (self.state / "registry.json").read_bytes()
+            for command in (("repair-agent-install", "alpha", "--agent", "codex", "--discard-local-changes"),
+                            ("link-location", "alpha", "--kind", "local", "--agent-id", "codex",
+                             "--location-id", "local:codex", "--path", str(self.target))):
+                with self.assertRaisesRegex(SystemExit, "overlap"):
+                    self.run_cli(*command, "--prune-retired")
+                self.assertTrue((self.target / "SKILL.md").exists())
+                self.assertTrue((retired / "SKILL.md").exists())
+                self.assertEqual(before, (self.state / "registry.json").read_bytes())
+                self.assertFalse(self.snapshot_names())
+            group["locations"] = {"local:codex": {"kind": "local", "agent_id": "codex", "path": str(self.target)}}
+            with self.assertRaisesRegex(SystemExit, "overlap"):
+                sync.prune_retired_installs(self.state, "alpha", group, self.project)
+            group.pop("locations")
+            (retired / "SKILL.md").unlink()
+            if retired != self.local:
+                retired.rmdir()
+        group["retired_installs"] = [{"path": str(self.target), "agent_id": "codex"}]
+        self.save()
+        for _ in range(2):
+            result = self.run_cli("repair-agent-install", "alpha", "--agent", "codex", "--prune-retired")[1]
+            self.assertEqual(result["status"], "already-current")
+            self.assertEqual(result["retired_paths"], [])
+            self.assertTrue(self.target.is_dir())
+            self.assertFalse(self.snapshot_names())
+
+    def _write_shared_root_adapters(self):
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text())
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".agents/skills"})
+        codex_adapter.write_text(json.dumps(codex_data))
+        workbuddy = self.project / "platforms/workbuddy"
+        workbuddy.mkdir(parents=True)
+        (workbuddy / "adapter.json").write_text(json.dumps({
+            "id": "workbuddy", "schema_version": 1, "version": "1.0.0",
+            "artifact_version": "1.0.0", "skills_path": ".", "skill_append": "SKILL.append.md",
+            "local_skill_roots": [{"type": "home-relative", "path": ".agents/skills"}],
+        }))
+        (workbuddy / "SKILL.append.md").write_text("## workbuddy adaptation\n")
+        (workbuddy / "CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
+        builder.build("codex", [], None, True)
+        builder.build("workbuddy", [], None, True)
+        shared = self.root / "home/.agents/skills"
+        shared.mkdir(parents=True, exist_ok=True)
+        return shared
+
+    def test_shared_root_copy_attributed_to_matching_agent_build(self):
+        shared = self._write_shared_root_adapters()
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        self.assertNotEqual(alpha["agent_builds"]["codex"]["output_digest"],
+                            alpha["agent_builds"]["workbuddy"]["output_digest"])
+
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared / "alpha")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("workbuddy", ["synced"])])
+        self.assertNotIn("agent-install-diverged", alpha["statuses"])
+        self.assertFalse([issue for issue in report["issues"] if issue["code"] == "agent-install-diverged"])
+        rel.validate_contract(report)
+
+        shutil.rmtree(shared / "alpha")
+        shutil.copytree(self.project / "dist/codex/skills/alpha", shared / "alpha")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("codex", ["synced"])])
+        self.assertNotIn("agent-install-diverged", alpha["statuses"])
+        rel.validate_contract(report)
+
+    def test_shared_root_identical_builds_keep_every_matching_agent(self):
+        shared = self._write_shared_root_adapters()
+        (self.project / "platforms/workbuddy/SKILL.append.md").write_text("")
+        builder.build("workbuddy", [], None, True)
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        self.assertEqual(alpha["agent_builds"]["codex"]["output_digest"],
+                         alpha["agent_builds"]["workbuddy"]["output_digest"])
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared / "alpha")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("codex", ["synced"]), ("workbuddy", ["synced"])])
+        rel.validate_contract(report)
+
+    def test_shared_root_modified_or_mode_changed_copy_still_diverges(self):
+        shared = self._write_shared_root_adapters()
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared / "alpha")
+        skill_file = shared / "alpha/SKILL.md"
+        original = skill_file.read_text()
+        skill_file.write_text(original + "\nLocal edit.\n")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("codex", ["agent-install-diverged"]), ("workbuddy", ["agent-install-diverged"])])
+        self.assertIn("agent-install-diverged", alpha["statuses"])
+        self.assertTrue([issue for issue in report["issues"]
+                         if issue["code"] == "agent-install-diverged" and issue.get("sync_id") == "alpha"])
+        rel.validate_contract(report)
+
+        skill_file.write_text(original)
+        skill_file.chmod(0o755)
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("workbuddy", ["agent-install-diverged"])])
+        rel.validate_contract(report)
+
+    def test_registered_shared_root_location_keeps_declared_agent(self):
+        shared = self._write_shared_root_adapters()
+        shutil.copytree(self.project / "dist/codex/skills/alpha", shared / "alpha")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(shared / "alpha"),
+            }
+        }
+        self.registry["groups"]["alpha"]["roles"].pop("local", None)
+        self.save()
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("workbuddy", ["agent-install-diverged"])])
+        self.assertIn("agent-install-diverged", alpha["statuses"])
+        rel.validate_contract(report)
+
+        shutil.rmtree(shared / "alpha")
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared / "alpha")
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        shared_installs = [i for i in alpha["local_installs"] if Path(i["path"]) == shared / "alpha"]
+        self.assertEqual([(i["agent_id"], i["statuses"]) for i in shared_installs],
+                         [("workbuddy", ["synced"])])
+        rel.validate_contract(report)
+
+    def test_agent_root_preferences_distinguish_native_and_shared_roots(self):
+        adapters, issues = rel.load_adapters(ROOT, [], {"HOME": str(self.root / "home")})
+        self.assertFalse(issues)
+        preferences = rel.agent_root_preferences(adapters)
+        home = str(self.root / "home")
+        def paths(agent_id, kind):
+            return {root["path"] for root in preferences[agent_id][kind] if root.get("path")}
+        self.assertEqual(paths("codex", "native"), {f"{home}/.codex/skills"})
+        self.assertEqual(paths("codex", "compatibility"), {f"{home}/.agents/skills"})
+        self.assertEqual(paths("dsh", "native"), {f"{home}/.dsh/skills"})
+        self.assertEqual(paths("dsh", "compatibility"), {f"{home}/.agents/skills"})
+        self.assertEqual(paths("workbuddy", "native"), {f"{home}/.workbuddy/skills"})
+        self.assertEqual(paths("workbuddy", "compatibility"), {f"{home}/.agents/skills"})
+        self.assertEqual(paths("workbuddy-ai", "native"), {f"{home}/.workbuddy-ai/skills"})
+        self.assertEqual(paths("workbuddy-ai", "compatibility"), set())
+
+    def test_repair_initializes_unregistered_install_in_native_root(self):
+        shared = self._write_shared_root_adapters()
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.save()
+        shutil.rmtree(self.target)
+        code, result = self.run_cli("repair-agent-install", "alpha", "--agent", "codex")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "reinstalled")
+        self.assertEqual(Path(result["target_path"]), self.local / "alpha")
+        self.assertIsNone(result["snapshot"])
+        self.assertTrue((self.local / "alpha/SKILL.md").is_file())
+        self.assertFalse((shared / "alpha").exists())
+        locations = sync.load_registry(self.state)["groups"]["alpha"]["locations"]
+        self.assertEqual(locations["local:codex"]["agent_id"], "codex")
+        self.assertEqual(locations["local:codex"]["path"], sync.normalized_absolute(self.local / "alpha"))
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        self.assertEqual(alpha["local_installs"][0]["path"], sync.normalized_absolute(self.local / "alpha"))
+        self.assertEqual(alpha["local_installs"][0]["statuses"], ["synced"])
+        self.assertIn("synced", alpha["statuses"])
+
+    def test_repair_requires_explicit_registration_for_shared_only_agent(self):
+        shared = self._write_shared_root_adapters()
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.save()
+        before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "shared compatibility root"):
+            self.run_cli("repair-agent-install", "alpha", "--agent", "workbuddy")
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+        self.assertFalse((shared / "alpha").exists())
+        code, _ = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy",
+            "--kind", "local", "--agent-id", "workbuddy", "--path", str(shared / "alpha"),
+        )
+        self.assertEqual(code, 0)
+        code, result = self.run_cli("repair-agent-install", "alpha", "--agent", "workbuddy")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(result["target_path"]), shared / "alpha")
+        self.assertTrue((shared / "alpha/SKILL.md").is_file())
+
+    def test_repair_requires_explicit_registration_for_multiple_native_roots(self):
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text())
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".codex/skills"})
+        codex_adapter.write_text(json.dumps(codex_data))
+        (self.root / "home/.codex/skills").mkdir(parents=True)
+        builder.build("codex", [], None, True)
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.save()
+        before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "multiple native install roots"):
+            self.run_cli("repair-agent-install", "alpha", "--agent", "codex")
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+
+    def test_retarget_prune_validates_new_retirement_before_rewrite(self):
+        group = self.registry["groups"]["alpha"]
+        group["locations"] = {"local:codex": {"kind": "local", "agent_id": "codex",
+                                                "path": str(self.target)}}
+        self.save()
+        native = self.target.with_name("moved")
+        command = ("link-location", "alpha", "--location-id", "local:codex", "--kind", "local",
+                   "--agent-id", "codex", "--path", str(native), "--replace", "--prune-retired")
+        original = self.target / "SKILL.md"
+        data = original.read_bytes()
+        before = (self.state / "registry.json").read_bytes()
+        original.unlink()
+        with self.assertRaisesRegex(SystemExit, "without SKILL"):
+            self.run_cli(*command)
+        self.assertEqual(before, (self.state / "registry.json").read_bytes())
+        self.assertFalse(self.snapshot_names())
+        original.write_bytes(data)
+        for _ in range(2):
+            self.assertEqual(self.run_cli(*command)[0], 0)
+            self.assertFalse(self.target.exists())
+            self.assertEqual(len(self.snapshot_names()), 1)
+
+    def test_rollback_rejects_overlapping_state_before_snapshot(self):
+        (self.target / "new").write_text("change")
+        result = self.repair()[1]
+        original_state = self.state
+        self.state = self.target / "state"
+        shutil.copytree(original_state, self.state)
+        before = (self.state / "registry.json").read_bytes()
+        snapshots = self.snapshot_names()
+        with self.assertRaisesRegex(SystemExit, "state and Agent install"):
+            self.run_cli("rollback", "alpha", "--snapshot", result["snapshot"], "--roles", "local")
+        self.assertEqual(before, (self.state / "registry.json").read_bytes())
+        self.assertEqual(snapshots, self.snapshot_names())
+
+    def test_shared_root_install_migrates_to_native_root(self):
+        shared = self._write_shared_root_adapters()
+        workbuddy_adapter = self.project / "platforms/workbuddy/adapter.json"
+        workbuddy_data = json.loads(workbuddy_adapter.read_text())
+        workbuddy_data["local_skill_roots"].append({"type": "home-relative", "path": ".workbuddy/skills"})
+        workbuddy_adapter.write_text(json.dumps(workbuddy_data))
+        builder.build("workbuddy", [], None, True)
+        shared_install = shared / "alpha"
+        shutil.copytree(self.project / "dist/workbuddy/alpha", shared_install)
+        native = self.root / "home/.workbuddy/skills/alpha"
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(shared_install),
+            }
+        }
+        self.save()
+        code, moved = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy",
+            "--kind", "local", "--agent-id", "workbuddy", "--path", str(native), "--replace",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(moved["location"]["path"], sync.normalized_absolute(native))
+        self.assertEqual(moved["retired_location_ids"], [])
+        code, repaired = self.run_cli(
+            "repair-agent-install", "alpha", "--agent", "workbuddy", "--prune-retired"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(repaired["target_path"]), native)
+        self.assertTrue((native / "SKILL.md").is_file())
+        self.assertFalse(shared_install.exists())
+        report = self.report()
+        alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+        workbuddy_installs = [i for i in alpha["local_installs"] if i["agent_id"] == "workbuddy"]
+        self.assertEqual([i["path"] for i in workbuddy_installs], [sync.normalized_absolute(native)])
+        self.assertEqual(workbuddy_installs[0]["statuses"], ["synced"])
+
     def test_workbuddy_editions_select_distinct_repair_targets(self):
         china = self.root / "home/.workbuddy/skills/alpha"
         intl = self.root / "home/.workbuddy-ai/skills/alpha"

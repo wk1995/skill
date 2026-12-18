@@ -6,6 +6,18 @@ version, date, and a change summary.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+- Change-Type: feature
+- Summary: Prefer each Agent's native root for new installs and treat shared roots such as `~/.agents/skills` as compatibility fallbacks: `repair-agent-install` initializes an unregistered install into the Agent's unique resolved native root, while shared-root copies in relationship reports are attributed to the Agent whose registration or trusted build matches before comparison.
+- Compatibility: Existing report schema, status vocabulary, commands, and shared-root registrations remain valid. Multiple native roots or shared-only roots require an explicit `link-location`; a shared-root install can be migrated with `link-location --replace` plus `repair-agent-install --prune-retired`. Sibling Agents sharing a root are no longer reported as `agent-install-diverged`, while unmatched or permission-divergent copies still are. Preflight source identity, ownership, state separation and retirement scope before snapshot or registration changes.
+
+## [0.7.0] - 2026-12-18
+
+- Change-Type: feature
+- Summary: Complete repository-to-machine sync instructions with declared-Builder coverage, selected install verification, and diagnosis of stale registrations, retired Skills, and unrelated local metadata warnings. Add an offline HTML relationship dashboard with search, abnormal-Skill filtering, dynamic Builder columns, full installation provenance, and warning details.
+- Compatibility: Existing triggers, JSON report schema, Markdown output, explicit json/markdown/both selections, exit codes, state formats, replacement authorization, and snapshot contracts remain supported. Optional html/all format choices are added; default report paths add an html key and mutation-triggered refreshes generate all three formats. No migration or new dependency is required. HTML shares protected paths, private permissions, and transactional replacement/recovery with existing formats. Inventory stays read-only with respect to builds and installations.
+
 ## [0.6.0] - 2026-12-15
 
 - Change-Type: feature
