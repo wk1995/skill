@@ -7,7 +7,7 @@
 - 已落地的契约测试：固定 report v1 的 JSON 结构、动态 Builder、身份派生链、状态语义、绝对路径、canonical 顺序和派生 summary。
 - 已落地的行为测试：adapter resolver、只读扫描、registry 兼容、Markdown 渲染、安全写入、命令接入、stale 语义和 Agent 安装修复；矩阵中标为“部分落地”或“实现阶段”的扩展对抗组合继续作为回归建设项。
 
-仓库现已实现 `relationships`、`link-location` 和 `repair-agent-install`。契约测试与端到端行为测试都进入 CI；没有 skip、expected-failure 或永远失败的占位用例。
+仓库现已实现 `relationships`、`link-location`、`unlink-location` 和 `repair-agent-install`。契约测试与端到端行为测试都进入 CI；没有 skip、expected-failure 或永远失败的占位用例。
 
 当前可直接运行：
 
@@ -63,7 +63,7 @@ bash tests/skill-relationships.sh
 | C06 | 契约 / 已落地 | 仅部分 Builder 有 build 而未标 `agent-build-partial` 失败；所有 Builder 缺失时必须标 missing。 | 13 |
 | C07 | 契约 / 已落地 | 所有已解析 path 必须为规范化绝对路径；Skill/Builder/status/source 顺序稳定；summary 必须由明细推导。 | 9, 20 |
 | A01 | 单元 / 已落地 | 从临时 `platforms/*/adapter.json` 发现 Codex、WorkBuddy 和第三方 Builder；`dist/` 不能反向声明支持。adapter ID 重复、目录不匹配、manifest 损坏分别报错。 | 13, 16, 17 |
-| A02 | 单元 / 已落地 | `home-relative`、可选/必需 `env` resolver；缺失根为 `missing-root`，不可解析为 `unresolved-root`。`--local-root` 可覆盖/补充但不写 adapter。 | 18, 19 |
+| A02 | 单元 / 已落地 | `home-relative`、可选/必需 `env` resolver（含相对 `path` 与 `default_home` 回退）；缺失根为 `missing-root`，不可解析为 `unresolved-root`。`--local-root` 可覆盖/补充但不写 adapter。 | 18, 19 |
 | A03 | 单元 / 部分落地 | 多 Builder 声明同一根和重复路径时只扫描一次，同时保留所有 Builder 归属；嵌套根和软链接别名组合继续扩充。 | 18, 19 |
 | B01 | 单元 / 已落地 | build manifest 的 sync ID、portable digest、core/adapter/artifact 版本、output digest 和相对产物路径全部核对；platform 错配、路径逃逸、重复 Skill 无效。 | 13, 15, 17, 23 |
 | B02 | 单元 / 已落地 | v1 manifest 被报告为身份不完整的无效 build，不能作为安装修复可信源；重新 build 生成 v2 后才可用。 | 23, 24, 25 |

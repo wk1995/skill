@@ -45,6 +45,10 @@ If a registered Agent install lacks `metadata.sync_id`, keep it visible as `regi
 
 Ordinary `sync --source repo` must stop before its first mutation when a target is an Agent installation. Portable sources are not installable Agent outputs.
 
+`link-location` refuses to change an existing location ID or to register a second same-path location ID unless `--replace` is explicit. Replacement revalidates the requested Agent root, rewrites same-Agent paths, and permits a same-path identity migration only from a non-shared old Agent root. Shared-root retags remain rejected. It retires duplicate same-path location IDs in the same group, preserves `derived_from`, and rewrites matching Agent-install snapshots so rollback still works. It moves a legacy `roles.local` entry only when no other Agent resolves the old or new path. An Agent with an explicit local location is not also selected from `roles.local` unless that legacy path is a distinct unresolved candidate; distinct candidates fail closed as ambiguous. It does not modify Skill files or change `kind`, `project_id`, or `source_id`. Keep shared-root Agents on separate registrations. After a path or identity change, repair with `--agent` matching the registered identity. A 1.1.0 China WorkBuddy install under `~/.agents/skills` remains `workbuddy`; do not retarget it to `codex`. An international WorkBuddy AI path must use `workbuddy-ai`. A failed snapshot rewrite restores the manifests it changed and retries that restore when the first attempt fails.
+
+Use `unlink-location` to explicitly remove a named location record when a stale project, local, or external registration blocks a new same-path registration. The command changes registry metadata only and never deletes the referenced files.
+
 Role registration and overwrite commands check their paths against all registry roles and locations, including other groups. An incomplete adapter discovery blocks installation-protection decisions; read-only inventory can still report the adapter error and continue with valid Builders. Explicitly registered local locations are inventoried even below direct-child scan depth, with the same identity checks and physical-path deduplication.
 
 Install equivalence includes file execute bits, checked separately from the unchanged manifest-v2 content digest. A permission mismatch is `agent-install-diverged` and requires authorized snapshot/replacement. Repair and rollback verify staged and installed execute bits; Agent snapshot rollback also checks the current target's non-empty sync ID before modifying it.
@@ -100,6 +104,31 @@ Investigate diagnostics by their full message and path before attempting repair:
   carry a message about an invalid or missing version. Do not assign invented
   identities/versions or suppress these findings to obtain a zero warning count.
 
+## Build Freshness And Test Installs
+
+New manifest-v2 builds add a top-level `source` record (Git URL, commit, branch,
+default branch, dirty state and channel) and per-Skill `input_digest` plus generated-file `output_modes`. This
+fingerprint includes portable files, Agent overrides, adapter files, builder code and execute
+bits. Source metadata stays in the build manifest and external registry, outside
+portable Skill inputs. `mainline` means a clean configured default-branch checkout;
+it does not certify an official release. Missing Git or unavailable default-branch
+metadata never proves mainline provenance.
+
+Legacy manifests without input or mode evidence set `rebuild_required` and remain inventory-readable while failing strict freshness checks. The relationship report exposes optional `input_digest` and `current_input_digest` evidence and marks mismatches `agent-build-stale`, including in strict mode. Malformed input evidence or artifact execute bits differing from `output_modes` invalidate the Agent build before any partial records can be consumed. Recursive `.git`, `.DS_Store`, cache and distribution paths share one exclusion rule across copy, digest, fingerprint and mode checks.
+
+Repair verifies generated modes and current portable and input digests before every mutation,
+including an already-current registry update. Legacy builds without input or mode evidence remain readable for
+inventory but must be rebuilt before repair. A stale build cannot be authorized
+by `--discard-local-changes` or `--allow-development`. Switching branches requires
+checking the selected current source and rebuilding when inputs differ.
+
+Development, dirty, detached or unknown-origin installs require explicit
+`--allow-development` test intent. Replacement still separately requires
+`--discard-local-changes`. Registry location `provenance` records both build-time
+and verified installation-time origins, fingerprints, and `test_install`.
+Same-path same-Agent re-registration retains this evidence; rollback restores
+prior evidence or clears it when the snapshot has no known provenance.
+
 ## URL Policy
 
 Record addresses separately from local paths:
@@ -138,12 +167,12 @@ For this skill, use:
 
 ```yaml
 metadata:
-  version: "0.2.4"
+  version: "0.7.0"
 ```
 
 When a group is synchronized, copy the selected source version to all targets. If target versions differ before sync, record them in the pre-sync snapshot and report the difference.
 
-When the skill-management repository is on `master` or its configured default branch, treat version mismatch as sufficient reason to sync: the higher `metadata.version` replaces the lower one. On feature or other non-default branches, do not sync only because versions differ unless the user explicitly requested sync or the branch task requires it.
+A version mismatch does not establish release provenance or content freshness. On the configured default branch, different versions and content require an explicit source after inspecting the differences. A branch development copy may have a higher number than the first mainline release. Do not choose an unresolved source by timestamps. Keep development changes under `[Unreleased]` and select one version at release finalization; published versions remain immutable.
 
 ## Conflict Policy
 
@@ -231,3 +260,5 @@ Documentation-only Skills can be copied after validation. Skills with executable
 - binaries or archives in `assets/`
 
 Before enabling or syncing executable content from an untrusted source, report the source path, version, digest, executable entrypoints, and permissions implied by extension metadata.
+
+New Agent snapshots include `original_modes`; snapshot creation verifies copied modes and rollback rejects mode drift before writes. Legacy snapshots without this evidence retain their previous compatibility behavior.

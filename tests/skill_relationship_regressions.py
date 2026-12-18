@@ -69,7 +69,9 @@ class ReviewRegressions(unittest.TestCase):
     def save(self):
         sync.save_registry(self.state, self.registry)
 
-    def run_cli(self, *argv):
+    def run_cli(self, *argv, allow_development=True):
+        if argv and argv[0] == "repair-agent-install" and allow_development:
+            argv = (*argv, "--allow-development")  # Isolated non-Git test fixtures.
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = sync.main(["--project-root", str(self.project), "--state-dir", str(self.state), *argv])
@@ -84,9 +86,268 @@ class ReviewRegressions(unittest.TestCase):
     def report(self):
         return rel.build_report(self.project, self.state, sync.load_registry(self.state))
 
+    def git_project(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.project), *args], stderr=subprocess.PIPE).decode().strip()
+        git("init", "-b", "main")
+        (self.project / ".gitignore").write_text("dist/\n")
+        git("add", "skills", "platforms", ".gitignore")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture")
+        git("remote", "add", "origin", "https://example.invalid/skills.git")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        builder.build("codex", [], None, True)
+        return git
+
+    def test_mainline_install_records_source_without_changing_portable_files(self):
+        git = self.git_project()
+        original = (self.project / "skills/alpha/SKILL.md").read_bytes()
+        code, result = self.run_cli("repair-agent-install", "alpha", "--agent", "codex", allow_development=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "already-current")
+        provenance = result["provenance"]
+        self.assertEqual(provenance["verified_source"]["commit"], git("rev-parse", "HEAD"))
+        self.assertEqual(provenance["verified_source"]["branch"], "main")
+        self.assertFalse(provenance["test_install"])
+        group = sync.load_registry(self.state)["groups"]["alpha"]
+        self.assertEqual(group["locations"]["local:codex"]["provenance"], provenance)
+        self.assertEqual((self.project / "skills/alpha/SKILL.md").read_bytes(), original)
+        self.assertFalse(self.snapshot_names())
+        # Re-registering an identical location must retain origin evidence.
+        self.run_cli("link-location", "alpha", "--location-id", "local:codex", "--kind", "local",
+                     "--agent-id", "codex", "--path", str(self.target))
+        self.assertEqual(sync.load_registry(self.state)["groups"]["alpha"]["locations"]["local:codex"]["provenance"], provenance)
+        self.run_cli("link-location", "alpha", "--location-id", "local:alias", "--kind", "local",
+                     "--agent-id", "codex", "--path", str(self.target), "--replace")
+        self.assertEqual(sync.load_registry(self.state)["groups"]["alpha"]["locations"]["local:alias"]["provenance"], provenance)
+        self.assertEqual(self.run_cli("status", "alpha")[1]["registered_agent_installs"]["local:alias"]["provenance"], provenance)
+
+    def test_development_install_rejection_success_and_idempotency(self):
+        git = self.git_project()
+        git("switch", "-c", "feature/test")
+        source = self.project / "skills/alpha/SKILL.md"
+        source.write_text(source.read_text().replace('version: "1.0.0"', 'version: "1.0.1"'))
+        builder.build("codex", [], None, True)
+        before = (self.state / "registry.json").read_bytes()
+        for _ in range(2):
+            with self.assertRaisesRegex(SystemExit, "--allow-development"):
+                self.run_cli("repair-agent-install", "alpha", "--agent", "codex", "--discard-local-changes", allow_development=False)
+            self.assertEqual((self.state / "registry.json").read_bytes(), before)
+            self.assertFalse(self.snapshot_names())
+        result = self.repair()[1]
+        self.assertTrue(result["provenance"]["test_install"])
+        self.assertEqual(result["provenance"]["build_source"]["branch"], "feature/test")
+        snapshots = self.snapshot_names()
+        self.assertEqual(self.repair()[1]["status"], "already-current")
+        self.assertEqual(self.snapshot_names(), snapshots)
+        self.run_cli("rollback", "alpha", "--snapshot", result["snapshot"], "--roles", "local")
+        self.assertNotIn("provenance", sync.load_registry(self.state)["groups"]["alpha"]["locations"]["local:codex"])
+
+    def test_stale_builds_rejected_before_even_already_current_then_rebuilt(self):
+        skill = self.project / "skills/alpha"
+        script = skill / "run.sh"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o644)
+        override = skill / "agent-builds/codex"
+        override.mkdir()
+        extra = override / "AGENT.txt"
+        extra.write_text("first")
+        adapter = self.project / "platforms/codex/adapter.json"
+        config = json.loads(adapter.read_text())
+        config["skill_append"] = "SKILL.append.md"
+        adapter.write_text(json.dumps(config))
+        (adapter.parent / "SKILL.append.md").write_text("initial adaptation")
+        builder.build("codex", [], None, True)
+        self.repair()
+        for path, content in [(skill / "SKILL.md", (skill / "SKILL.md").read_text().replace('1.0.0', '1.0.1')),
+                              (skill / "README.md", "new portable content"), (extra, "new overlay"),
+                              (self.project / "platforms/codex/SKILL.append.md", "new adaptation")]:
+            with self.subTest(path=path):
+                path.write_text(content)
+                before = (self.state / "registry.json").read_bytes()
+                snapshots = self.snapshot_names()
+                installed = rel.digest_tree(self.target)
+                with self.assertRaisesRegex(SystemExit, "stale or legacy"):
+                    self.repair()
+                self.assertEqual((self.state / "registry.json").read_bytes(), before)
+                self.assertEqual(self.snapshot_names(), snapshots)
+                self.assertEqual(rel.digest_tree(self.target), installed)
+                builder.build("codex", [], None, True)
+                self.assertEqual(self.repair()[1]["status"], "reinstalled")
+                self.assertEqual(self.repair()[1]["status"], "already-current")
+        script.chmod(0o755)
+        with self.assertRaisesRegex(SystemExit, "stale or legacy"):
+            self.repair()
+        builder.build("codex", [], None, True)
+        self.repair()
+        self.assertEqual((self.target / "run.sh").stat().st_mode & 0o111, 0o111)
+        manifest = json.loads(self.manifest_path.read_text())
+        manifest["skills"][0].pop("input_digest")
+        self.manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(SystemExit, "stale or legacy"):
+            self.repair()
+
+    def test_default_lower_version_replaces_development_copy_only_after_explicit_choice(self):
+        git = self.git_project()
+        git("switch", "-c", "feature/version")
+        source = self.project / "skills/alpha/SKILL.md"
+        original = source.read_text()
+        source.write_text(original.replace('1.0.0', '1.0.1'))
+        builder.build("codex", [], None, True)
+        self.repair()
+        source.write_text(original)
+        git("switch", "main")
+        # A development build cannot be reused after switching back to main.
+        with self.assertRaisesRegex(SystemExit, "stale or legacy"):
+            self.run_cli("repair-agent-install", "alpha", "--agent", "codex", allow_development=False)
+        builder.build("codex", [], None, True)
+        with self.assertRaisesRegex(SystemExit, "existing copy was preserved"):
+            self.run_cli("repair-agent-install", "alpha", "--agent", "codex", allow_development=False)
+        result = self.run_cli("repair-agent-install", "alpha", "--agent", "codex", "--discard-local-changes", allow_development=False)[1]
+        self.assertEqual(sync.read_skill_metadata(self.target)["version"], "1.0.0")
+        self.assertFalse(result["provenance"]["test_install"])
+        self.assertEqual(self.run_cli("repair-agent-install", "alpha", "--agent", "codex", allow_development=False)[1]["status"], "already-current")
+        # Rollback restores the development copy's provenance as well as its files.
+        self.run_cli("rollback", "alpha", "--snapshot", result["snapshot"], "--roles", "local")
+        location = sync.load_registry(self.state)["groups"]["alpha"]["locations"]["local:codex"]
+        self.assertTrue(location["provenance"]["test_install"])
+        self.assertEqual(sync.read_skill_metadata(self.target)["version"], "1.0.1")
+
+    def test_builder_change_requires_rebuild_even_when_installed_output_is_equal(self):
+        producer = self.project / "scripts/agent_build.py"
+        producer.parent.mkdir()
+        producer.write_text("# changed generator\n")
+        before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "stale or legacy"):
+            self.repair()
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+        self.assertFalse(self.snapshot_names())
+        builder.build("codex", [], None, True)
+        self.assertEqual(self.repair()[1]["status"], "already-current")
+        self.assertFalse(self.snapshot_names())
+
+    def test_builder_preflights_producer_and_preserves_output_if_inputs_change(self):
+        manifest = self.manifest_path.read_bytes()
+        with patch.object(builder, "input_digest", side_effect=["a" * 64, "b" * 64]):
+            with self.assertRaisesRegex(builder.BuildError, "inputs changed while building"):
+                builder.build("codex", ["alpha"], None, True)
+        self.assertEqual(self.manifest_path.read_bytes(), manifest)
+        self.assertFalse(list((self.project / "dist").glob(".codex-build-*")))
+        producer = self.project / "scripts/agent_build.py"
+        producer.parent.mkdir()
+        real = self.root / "producer.py"
+        real.write_text("# do not follow this link")
+        producer.symlink_to(real)
+        output = self.root / "new-output/codex"
+        with self.assertRaisesRegex(builder.BuildError, "producer must not be a symbolic link"):
+            builder.build("codex", ["alpha"], str(output), False)
+        self.assertFalse(output.parent.exists())
+
+    def test_selected_build_does_not_include_following_siblings(self):
+        builder.build("codex", ["alpha"], None, True)
+        manifest = json.loads(self.manifest_path.read_text())
+        self.assertEqual([item["sync_id"] for item in manifest["skills"]], ["alpha"])
+        before = self.manifest_path.read_bytes()
+        with self.assertRaisesRegex(builder.BuildError, "unknown Skill"):
+            builder.build("codex", ["missing"], None, True)
+        self.assertEqual(self.manifest_path.read_bytes(), before)
+
+    def test_builder_publication_failure_retains_previous_artifact(self):
+        before = self.manifest_path.read_bytes()
+        replace = os.replace
+        output = self.project / "dist/codex"
+        def fail_publish(source, destination):
+            if Path(source).name.startswith(".codex-build-") and Path(destination) == output:
+                raise OSError("publication fault")
+            return replace(source, destination)
+        with patch.object(os, "replace", side_effect=fail_publish):
+            with self.assertRaisesRegex(OSError, "publication fault"):
+                builder.build("codex", [], None, True)
+        self.assertTrue(self.manifest_path.exists(), "previous artifact was deleted before failed publication")
+        self.assertEqual(self.manifest_path.read_bytes(), before)
+        self.assertFalse(list(output.parent.glob(".codex-build-*")))
+        self.assertFalse(list(output.parent.glob(".codex-previous-*")))
+        builder.build("codex", [], None, True)
+        self.assertEqual([r["sync_id"] for r in json.loads(self.manifest_path.read_text())["skills"]], ["alpha", "gamma"])
+
+    def test_builder_failed_recovery_preserves_both_artifacts(self):
+        before = self.manifest_path.read_bytes()
+        replace = os.replace
+        output = self.project / "dist/codex"
+        def fail_publish_and_restore(source, destination):
+            if Path(destination) == output:
+                raise OSError("publication/recovery fault")
+            return replace(source, destination)
+        with patch.object(os, "replace", side_effect=fail_publish_and_restore):
+            with self.assertRaisesRegex(builder.BuildError, "previous artifact preserved"):
+                builder.build("codex", [], None, True)
+        backups = list(output.parent.glob(".codex-previous-*/artifact/.agent-build.json"))
+        staged = list(output.parent.glob(".codex-build-*/.agent-build.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), before)
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(json.loads(staged[0].read_text())["platform"], "codex")
+
+    def test_unknown_detached_and_dirty_sources_require_test_intent_before_writes(self):
+        git = self.git_project()
+        before = (self.state / "registry.json").read_bytes()
+        argv = ("repair-agent-install", "alpha", "--agent", "codex")
+        with patch.dict(os.environ, {"PATH": ""}):
+            with self.assertRaisesRegex(SystemExit, "--allow-development"):
+                self.run_cli(*argv, allow_development=False)
+        git("switch", "--detach")
+        with self.assertRaisesRegex(SystemExit, "--allow-development"):
+            self.run_cli(*argv, allow_development=False)
+        git("switch", "main")
+        (self.project / "notes.txt").write_text("uncommitted")
+        with self.assertRaisesRegex(SystemExit, "--allow-development"):
+            self.run_cli(*argv, allow_development=False)
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+        self.assertFalse(self.snapshot_names())
+
+    def test_rollback_repairs_provenance_even_when_content_is_already_current(self):
+        self.git_project()
+        original = self.run_cli("repair-agent-install", "alpha", "--agent", "codex", allow_development=False)[1]["provenance"]
+        (self.target / "LOCAL.txt").write_text("save local state")
+        repaired = self.repair()[1]
+        registry = sync.load_registry(self.state)
+        registry["groups"]["alpha"]["locations"]["local:codex"]["provenance"] = {"test_install": True}
+        sync.save_registry(self.state, registry)
+        # Put snapshot content back without restoring its metadata.
+        (self.target / "LOCAL.txt").write_text("save local state")
+        snapshots = self.snapshot_names()
+        argv = ("rollback", "alpha", "--snapshot", repaired["snapshot"], "--roles", "local")
+        self.assertEqual(self.run_cli(*argv)[1]["status"], "already-current")
+        restored = sync.load_registry(self.state)["groups"]["alpha"]["locations"]["local:codex"]["provenance"]
+        self.assertEqual(restored, original)
+        self.assertEqual(self.run_cli(*argv)[1]["status"], "already-current")
+        self.assertEqual(self.snapshot_names(), snapshots)
+
+    def test_portable_version_conflict_requires_explicit_source_before_snapshots(self):
+        self.git_project()
+        portable = self.project / "skills/alpha"
+        external = self.root / "external-alpha"
+        shutil.copytree(portable, external)
+        entry = external / "SKILL.md"
+        entry.write_text(entry.read_text().replace('1.0.0', '1.0.1'))
+        self.registry["groups"]["alpha"]["roles"] = {"repo": str(portable), "external": str(external)}
+        self.save()
+        before = (self.state / "registry.json").read_bytes()
+        original = entry.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "version order does not establish"):
+            self.run_cli("sync", "alpha")
+        self.assertEqual(entry.read_bytes(), original)
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+        self.assertFalse(self.snapshot_names())
+        self.assertEqual(self.run_cli("sync", "alpha", "--source", "repo")[0], 0)
+        self.assertEqual(entry.read_bytes(), (portable / "SKILL.md").read_bytes())
+        self.run_cli("sync", "alpha", "--source", "repo")
+        self.assertEqual(entry.read_bytes(), (portable / "SKILL.md").read_bytes())
+
     def test_invalid_manifest_fields_report_without_aborting(self):
         original = self.manifest_path.read_text()
         invalid = {"portable_digest": ["not-a-digest", None, [], "A" * 64],
+                   "input_digest": ["not-a-digest", None, [], "A" * 64],
                    "output_digest": [False, ""], "core_version": ["bad", 1],
                    "path": ["../alpha", "", ".", "/tmp/alpha", "skills//alpha", "skills\\alpha", 1],
                    "sync_id": ["Bad ID", []], "name": [None]}
@@ -101,6 +362,304 @@ class ReviewRegressions(unittest.TestCase):
                     self.assertTrue(all(not s["agent_builds"]["codex"]["present"] for s in report["skills"]))
         self.manifest_path.write_text(original)
         self.assertFalse(self.report()["issues"])
+
+    def test_report_and_repair_agree_on_input_freshness(self):
+        skill = self.project / "skills/alpha"
+        for path in [skill / "agent-builds/codex/override.txt",
+                     self.project / "platforms/codex/CHANGELOG.md",
+                     self.project / "scripts/agent_build.py"]:
+            with self.subTest(path=path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text((path.read_text() if path.exists() else "") + "changed\n")
+                report = self.report()
+                alpha = next(s for s in report["skills"] if s["sync_id"] == "alpha")
+                self.assertIn("agent-build-stale", alpha["statuses"])
+                self.assertEqual(self.run_cli("relationships", "--strict")[0], 2)
+                self.assertNotEqual(alpha["agent_builds"]["codex"]["input_digest"],
+                                    alpha["agent_builds"]["codex"]["current_input_digest"])
+                with self.assertRaisesRegex(SystemExit, "stale or legacy"):
+                    self.repair()
+                builder.build("codex", [], None, True)
+                self.repair()
+                self.assertNotIn("agent-build-stale", self.report()["skills"][0]["statuses"])
+                self.assertEqual(self.repair()[1]["status"], "already-current")
+                self.assertEqual(self.run_cli("relationships", "--strict")[0], 0)
+
+        script = skill / "run.sh"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o644)
+        builder.build("codex", [], None, True)
+        self.repair()
+        script.chmod(0o755)
+        report = self.report()
+        self.assertIn("agent-build-stale", report["skills"][0]["statuses"])
+        invalid = copy.deepcopy(report)
+        invalid["skills"][0]["statuses"] = ["synced"]
+        with self.assertRaisesRegex(rel.RelationshipError, "must contain agent-build-stale"):
+            rel.validate_contract(invalid)
+        invalid = copy.deepcopy(report)
+        invalid["skills"][0]["agent_builds"]["codex"].pop("input_digest")
+        with self.assertRaisesRegex(rel.RelationshipError, "current_input_digest requires input_digest"):
+            rel.validate_contract(invalid)
+        builder.build("codex", [], None, True)
+        self.repair()
+        self.assertEqual(self.run_cli("relationships", "--strict")[0], 0)
+
+    def test_later_invalid_input_evidence_preserves_all_repair_state(self):
+        original = self.manifest_path.read_text()
+        before_state = sync.state_tree_manifest(self.state)
+        before_install = sync.state_tree_manifest(self.target)
+        before_source = sync.state_tree_manifest(self.project / "skills")
+        for value in (None, [], "A" * 64):
+            manifest = json.loads(original)
+            manifest["skills"][1]["input_digest"] = value
+            self.manifest_path.write_text(json.dumps(manifest))
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "no trusted"):
+                self.repair()
+            self.assertEqual(sync.state_tree_manifest(self.state), before_state)
+            self.assertEqual(sync.state_tree_manifest(self.target), before_install)
+            self.assertEqual(sync.state_tree_manifest(self.project / "skills"), before_source)
+        self.manifest_path.write_text(original)
+        self.assertEqual(self.repair()[1]["status"], "already-current")
+        self.assertEqual(self.repair()[1]["status"], "already-current")
+        self.assertFalse(self.snapshot_names())
+
+    def test_added_execute_bits_and_invalid_snapshot_modes_are_rejected(self):
+        source = self.project / "skills/alpha/README.md"
+        source.write_text("non-executable content")
+        source.chmod(0o644)
+        builder.build("codex", [], None, True)
+        self.repair()
+        artifact = self.project / "dist/codex/skills/alpha/README.md"
+        artifact.chmod(0o755)
+        before = sync.state_tree_manifest(self.state)
+        installed = sync.state_tree_manifest(self.target)
+        with self.assertRaisesRegex(SystemExit, "no trusted"):
+            self.repair()
+        self.assertEqual(sync.state_tree_manifest(self.state), before)
+        self.assertEqual(sync.state_tree_manifest(self.target), installed)
+        builder.build("codex", [], None, True)
+        self.assertEqual(self.repair()[1]["status"], "already-current")
+
+        (self.target / "LOCAL.txt").write_text("restore")
+        repaired = self.repair()[1]
+        snapshot = self.state / "snapshots/alpha" / repaired["snapshot"] / "manifest.json"
+        original = snapshot.read_text()
+        invalid_boolean = dict(json.loads(original)["original_modes"], **{"README.md": False})
+        argv = ("rollback", "alpha", "--snapshot", repaired["snapshot"], "--roles", "local")
+        for value in (None, [], invalid_boolean):
+            manifest = json.loads(original)
+            manifest["original_modes"] = value
+            snapshot.write_text(json.dumps(manifest))
+            before = sync.state_tree_manifest(self.state)
+            installed = sync.state_tree_manifest(self.target)
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "snapshot failed executable"):
+                self.run_cli(*argv)
+            self.assertEqual(sync.state_tree_manifest(self.state), before)
+            self.assertEqual(sync.state_tree_manifest(self.target), installed)
+        snapshot.write_text(original)
+        self.run_cli(*argv)
+        self.assertEqual((self.target / "LOCAL.txt").read_text(), "restore")
+        snapshots = self.snapshot_names()
+        self.assertEqual(self.run_cli(*argv)[1]["status"], "already-current")
+        self.assertEqual(self.snapshot_names(), snapshots)
+
+    def test_recursive_exclusions_in_portable_convert_sync_and_rollback(self):
+        source = self.project / "skills/alpha"
+        secret = source / "nested/.DS_Store/ignored.txt"
+        secret.parent.mkdir(parents=True)
+        secret.write_text("source-only transient")
+        (source / "nested/.git").write_text("ignored Git metadata")
+        kept = source / "nested/kept.txt"
+        kept.write_text("old")
+        external = self.root / "external-alpha"
+        self.registry["groups"]["alpha"]["roles"].pop("local")
+        self.save()
+        self.run_cli("convert", "alpha", "--source-path", str(source), "--source-role", "repo",
+                     "--target-path", str(external), "--target-role", "external")
+        self.assertFalse((external / "nested/.DS_Store").exists())
+        self.assertFalse((external / "nested/.git").exists())
+        kept.write_text("new")
+        synced = self.run_cli("sync", "alpha", "--source", "repo")[1]
+        payload = self.state / "snapshots/alpha" / synced["snapshot"] / "external"
+        self.assertFalse((payload / "nested/.DS_Store").exists())
+        self.assertEqual((external / "nested/kept.txt").read_text(), "new")
+        self.run_cli("rollback", "alpha", "--snapshot", synced["snapshot"], "--roles", "external")
+        self.assertEqual((external / "nested/kept.txt").read_text(), "old")
+        self.assertEqual(kept.read_text(), "new")
+        self.assertEqual(secret.read_text(), "source-only transient")
+        self.run_cli("sync", "alpha", "--source", "repo")
+        self.assertEqual((external / "nested/kept.txt").read_text(), "new")
+
+    def test_builder_backup_move_failure_and_first_publication_failure(self):
+        output = self.project / "dist/codex"
+        previous = sync.state_tree_manifest(output)
+        sources = sync.state_tree_manifest(self.project / "skills")
+        replace = os.replace
+        def fail_backup(source, destination):
+            if Path(source) == output and Path(destination).name == "artifact":
+                raise OSError("backup move fault")
+            return replace(source, destination)
+        with patch.object(os, "replace", side_effect=fail_backup):
+            with self.assertRaisesRegex(OSError, "backup move fault"):
+                builder.build("codex", [], None, True)
+        self.assertEqual(sync.state_tree_manifest(output), previous)
+        self.assertEqual(sync.state_tree_manifest(self.project / "skills"), sources)
+        self.assertFalse(list(output.parent.glob(".codex-*-*")))
+        fresh = self.root / "first-build/codex"
+        def fail_first_publication(source, destination):
+            if Path(destination) == fresh:
+                raise OSError("first publication fault")
+            return replace(source, destination)
+        with patch.object(os, "replace", side_effect=fail_first_publication):
+            with self.assertRaisesRegex(OSError, "first publication fault"):
+                builder.build("codex", [], str(fresh), False)
+        self.assertFalse(fresh.exists())
+        self.assertFalse(list(fresh.parent.iterdir()))
+        self.assertEqual(sync.state_tree_manifest(output), previous)
+        builder.build("codex", [], None, True)
+        self.assertEqual(sync.state_tree_manifest(output), previous)
+
+    def test_artifact_execute_bit_corruption_rejected_before_repair_mutation(self):
+        skill = self.project / "skills/alpha"
+        for relative in ["run.sh", "scripts/nested/run.sh", "agent-builds/codex/override.sh"]:
+            src = skill / relative
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text("#!/bin/sh\nexit 0\n")
+            src.chmod(0o755)
+        builder.build("codex", [], None, True)
+        self.repair()
+        for relative in ["run.sh", "scripts/nested/run.sh", "override.sh"]:
+            artifact = self.project / "dist/codex/skills/alpha" / relative
+            artifact.chmod(0o644)
+            before = (self.state / "registry.json").read_bytes()
+            snapshots = self.snapshot_names()
+            with self.subTest(relative=relative), self.assertRaisesRegex(SystemExit, "no trusted"):
+                self.repair()
+            self.assertEqual((self.state / "registry.json").read_bytes(), before)
+            self.assertEqual(self.snapshot_names(), snapshots)
+            self.assertEqual((self.target / relative).stat().st_mode & 0o111, 0o111)
+            self.assertTrue(any(i["code"] == "agent-build-invalid" for i in self.report()["issues"]))
+            builder.build("codex", [], None, True)
+            self.assertEqual(self.repair()[1]["status"], "already-current")
+
+    def test_recursive_transients_are_excluded_across_build_report_repair_and_rollback(self):
+        override = self.project / "skills/alpha/agent-builds/codex"
+        excluded = [".git", "nested/.git", "other/.git/run.sh", ".DS_Store/run.sh", "nested/.DS_Store/run.sh"]
+        included = [".git-hooks/run.sh", ".DS_Store-data/run.sh", "nested/run.sh"]
+        for relative in excluded + included:
+            path = override / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("old")
+        builder.build("codex", [], None, True)
+        self.repair()
+        for relative in excluded:
+            self.assertFalse((self.target / relative).exists())
+            (override / relative).write_text("new")
+        self.assertEqual(self.repair()[1]["status"], "already-current")
+        self.assertNotIn("agent-build-stale", self.report()["skills"][0]["statuses"])
+        for relative in included:
+            path = override / relative
+            self.assertEqual((self.target / relative).read_text(), "old")
+            path.write_text("new")
+            before = (self.state / "registry.json").read_bytes()
+            snapshots = self.snapshot_names()
+            with self.subTest(relative=relative), self.assertRaisesRegex(SystemExit, "stale or legacy"):
+                self.repair()
+            self.assertEqual((self.state / "registry.json").read_bytes(), before)
+            self.assertEqual(self.snapshot_names(), snapshots)
+            builder.build("codex", [], None, True)
+            repaired = self.repair()[1]
+            self.assertEqual((self.target / relative).read_text(), "new")
+            self.assertEqual(self.repair()[1]["status"], "already-current")
+            self.run_cli("rollback", "alpha", "--snapshot", repaired["snapshot"], "--roles", "local")
+            self.assertEqual((self.target / relative).read_text(), "old")
+            self.repair()
+
+    def test_later_invalid_mode_record_cannot_supply_partial_builds(self):
+        original = self.manifest_path.read_text()
+        before = (self.state / "registry.json").read_bytes()
+        for value in (None, [], {"SKILL.md": False}, {"SKILL.md": 0o777}):
+            manifest = json.loads(original)
+            manifest["skills"][1]["output_modes"] = value
+            self.manifest_path.write_text(json.dumps(manifest))
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "no trusted"):
+                self.repair()
+            self.assertEqual((self.state / "registry.json").read_bytes(), before)
+            self.assertFalse(self.snapshot_names())
+            self.assertTrue(all(not s["agent_builds"]["codex"]["present"] for s in self.report()["skills"]))
+        self.manifest_path.write_text(original)
+        self.assertEqual(self.repair()[1]["status"], "already-current")
+
+    def test_legacy_build_evidence_requires_rebuild_in_report_and_repair(self):
+        before = (self.state / "registry.json").read_bytes()
+        for field in ("input_digest", "output_modes"):
+            manifest = json.loads(self.manifest_path.read_text())
+            manifest["skills"][0].pop(field)
+            self.manifest_path.write_text(json.dumps(manifest))
+            alpha = self.report()["skills"][0]
+            self.assertTrue(alpha["agent_builds"]["codex"]["rebuild_required"])
+            self.assertIn("agent-build-stale", alpha["statuses"])
+            self.assertEqual(self.run_cli("relationships", "--strict")[0], 2)
+            with self.assertRaisesRegex(SystemExit, "stale or legacy"):
+                self.repair()
+            self.assertEqual((self.state / "registry.json").read_bytes(), before)
+            self.assertFalse(self.snapshot_names())
+            builder.build("codex", [], None, True)
+            self.assertEqual(self.run_cli("relationships", "--strict")[0], 0)
+            self.assertEqual(self.repair()[1]["status"], "already-current")
+            before = (self.state / "registry.json").read_bytes()
+
+    def test_snapshot_mode_corruption_rejected_before_rollback_mutation(self):
+        src = self.project / "skills/alpha/scripts/run.sh"
+        src.parent.mkdir()
+        src.write_text("#!/bin/sh\nexit 0\n")
+        src.chmod(0o755)
+        builder.build("codex", [], None, True)
+        self.repair()
+        installed = self.target / "scripts/run.sh"
+        installed.chmod(0o644)
+        repaired = self.repair()[1]
+        payload = self.state / "snapshots/alpha" / repaired["snapshot"] / "local-codex/scripts/run.sh"
+        payload.chmod(0o755)
+        before = (self.state / "registry.json").read_bytes()
+        snapshots = self.snapshot_names()
+        argv = ("rollback", "alpha", "--snapshot", repaired["snapshot"], "--roles", "local")
+        with self.assertRaisesRegex(SystemExit, "snapshot failed executable permission verification"):
+            self.run_cli(*argv)
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+        self.assertEqual(self.snapshot_names(), snapshots)
+        self.assertEqual(installed.stat().st_mode & 0o111, 0o111)
+        payload.chmod(0o644)
+        self.run_cli(*argv)
+        self.assertEqual(installed.stat().st_mode & 0o111, 0)
+        snapshots = self.snapshot_names()
+        self.assertEqual(self.run_cli(*argv)[1]["status"], "already-current")
+        self.assertEqual(self.snapshot_names(), snapshots)
+
+    def test_new_commands_run_from_every_distributed_adapter_without_git(self):
+        for adapter in sorted((ROOT / "platforms").glob("*/adapter.json")):
+            agent = adapter.parent.name
+            output = self.root / "artifacts" / agent
+            subprocess.run([sys.executable, str(ROOT / "scripts/agent_build.py"), agent,
+                            "--skill", "sync-skills", "--output", str(output)],
+                           check=True, capture_output=True)
+            manifest = json.loads((output / ".agent-build.json").read_text())
+            built = output / manifest["skills"][0]["path"]
+            script = built / "scripts/skill_sync.py"
+            environment = dict(os.environ, PATH="", PYTHONPATH="", PYTHONDONTWRITEBYTECODE="1")
+            (self.target / "LOCAL.txt").write_text(agent)
+            argv = [sys.executable, "-S", str(script), "--project-root", str(self.project),
+                    "--state-dir", str(self.state), "repair-agent-install", "alpha", "--agent", "codex",
+                    "--allow-development", "--discard-local-changes"]
+            first = subprocess.run(argv, cwd=self.root, env=environment, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(json.loads(first.stdout)["status"], "reinstalled")
+            snapshots = self.snapshot_names()
+            second = subprocess.run(argv, cwd=self.root, env=environment, capture_output=True, text=True)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(json.loads(second.stdout)["status"], "already-current")
+            self.assertEqual(self.snapshot_names(), snapshots)
 
     def test_corrupt_manifest_cannot_supply_repair(self):
         (self.target / "LOCAL.txt").write_text("preserve")
@@ -145,6 +704,51 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(self.run_cli(*argv)[0], 0)
         self.assertEqual(len(sync.load_registry(self.state)["groups"]["alpha"]["locations"]), 1)
 
+    def test_precise_build_provenance_cannot_cross_agent_on_same_path(self):
+        legacy = self.root / "home/.agents/skills/alpha"
+        legacy.parent.mkdir(parents=True)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", legacy)
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        adapter_data = json.loads(codex_adapter.read_text())
+        adapter_data["local_skill_roots"].append(
+            {"type": "home-relative", "path": ".agents/skills"}
+        )
+        codex_adapter.write_text(json.dumps(adapter_data))
+        self._write_workbuddy_edition_adapters()
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local",
+                "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy",
+                "path": str(legacy),
+            }
+        }
+        self.save()
+        before = (self.state / "registry.json").read_bytes()
+        for extra in ((), ("--derived-from", "build:codex")):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(SystemExit, "cannot change agent_id"):
+                    self.run_cli(
+                        "link-location", "alpha", "--location-id", "local:workbuddy",
+                        "--kind", "local", "--agent-id", "codex", "--path", str(legacy),
+                        "--replace", *extra,
+                    )
+                self.assertEqual((self.state / "registry.json").read_bytes(), before)
+                recorded = sync.load_registry(self.state)["groups"]["alpha"]["locations"]["local:workbuddy"]
+                self.assertEqual(recorded["agent_id"], "workbuddy")
+                self.assertEqual(recorded["derived_from"], "build:workbuddy")
+
+    def test_malformed_location_record_is_rejected_before_overwrite(self):
+        self.registry["groups"]["alpha"]["locations"] = {"local:codex": "CORRUPT"}
+        self.save()
+        before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "malformed location record"):
+            self.run_cli(
+                "link-location", "alpha", "--location-id", "local:codex",
+                "--kind", "local", "--agent-id", "codex", "--path", str(self.target),
+            )
+        self.assertEqual((self.state / "registry.json").read_bytes(), before)
+
     def test_identical_symlink_install_rejected_without_state(self):
         store = self.local / ".alpha-store"
         self.target.rename(store)
@@ -177,10 +781,10 @@ class ReviewRegressions(unittest.TestCase):
                         if Path(source).name == "previous" and recovery_fails:
                             raise OSError("recovery fault")
                         return original_replace(source, target)
-                    def digest(path):
+                    def digest(path, **kwargs):
                         if post_install and installed and Path(path) == self.target:
                             return "0" * 64
-                        return original_digest(path)
+                        return original_digest(path, **kwargs)
                     with patch.object(os, "replace", side_effect=replace), patch.object(sync, "relationship_digest_tree", side_effect=digest):
                         with self.assertRaises(SystemExit) as failure:
                             self.repair()
@@ -322,7 +926,8 @@ class ReviewRegressions(unittest.TestCase):
     def test_installed_skill_can_generate_report(self):
         # Real adapters and real portable Skill, then execute outside the checkout
         # using only the standard library (-S) and no optional executables.
-        for agent, relative in (("codex", "skills/sync-skills"), ("workbuddy", "sync-skills")):
+        for agent, relative in (("codex", "skills/sync-skills"), ("dsh", "sync-skills"),
+                                ("opencode", "sync-skills"), ("workbuddy", "sync-skills")):
             output = self.root / f"distribution-{agent}"
             built = subprocess.run([sys.executable, str(ROOT / "scripts/agent_build.py"), agent,
                                     "--skill", "sync-skills", "--output", str(output)], capture_output=True, text=True)
@@ -412,10 +1017,760 @@ class ReviewRegressions(unittest.TestCase):
         paths = {r.get("path") for r in codex["local_skill_roots"]}
         self.assertIn(str(self.root / "home/.agents/skills"), paths)
         self.assertIn(str(self.root / "home/.codex/skills"), paths)
-        roots = rel.deduplicate_roots(adapters)
-        shared = next(r for r in roots if r.get("path") == str(self.root / "home/.agents/skills"))
-        self.assertEqual(shared["agent_ids"], ["codex", "workbuddy"])
+        workbuddy = next(a for a in adapters if a["id"] == "workbuddy")
+        wb_paths = {r.get("path") for r in workbuddy["local_skill_roots"]}
+        self.assertEqual(wb_paths, {
+            str(self.root / "home/.workbuddy/skills"),
+            str(self.root / "home/.agents/skills"),
+        })
+        workbuddy_ai = next(a for a in adapters if a["id"] == "workbuddy-ai")
+        wb_ai_paths = {r.get("path") for r in workbuddy_ai["local_skill_roots"]}
+        self.assertEqual(wb_ai_paths, {str(self.root / "home/.workbuddy-ai/skills")})
+        self.assertNotIn(str(self.root / "home/.workbuddy-ai/skills"), wb_paths)
+        self.assertNotIn(str(self.root / "home/.workbuddy/skills"), wb_ai_paths)
+        dsh = next(a for a in adapters if a["id"] == "dsh")
+        dsh_paths = {r.get("path") for r in dsh["local_skill_roots"]}
+        self.assertEqual(dsh_paths, {
+            str(self.root / "home/.dsh/skills"),
+            str(self.root / "home/.agents/skills"),
+        })
+        self.assertNotIn(str(self.root / "home/.dsh/skills"), wb_paths)
+        self.assertNotIn(str(self.root / "home/.dsh/skills"), wb_ai_paths)
+        self.assertNotIn(str(self.root / "home/.workbuddy/skills"), dsh_paths)
+        self.assertNotIn(str(self.root / "home/.workbuddy-ai/skills"), dsh_paths)
+        opencode = next(a for a in adapters if a["id"] == "opencode")
+        opencode_paths = {r.get("path") for r in opencode["local_skill_roots"]}
+        self.assertEqual(opencode_paths, {
+            str(self.root / "home/.config/opencode/skills"),
+            str(self.root / "home/.claude/skills"),
+            str(self.root / "home/.agents/skills"),
+        })
+        self.assertNotIn(str(self.root / "home/.config/opencode/skills"), wb_paths)
+        self.assertNotIn(str(self.root / "home/.config/opencode/skills"), wb_ai_paths)
+        self.assertNotIn(str(self.root / "home/.config/opencode/skills"), dsh_paths)
+        self.assertNotIn(str(self.root / "home/.claude/skills"), wb_paths)
+        self.assertNotIn(str(self.root / "home/.claude/skills"), dsh_paths)
+        self.assertNotIn(str(self.root / "home/.workbuddy/skills"), opencode_paths)
+        self.assertNotIn(str(self.root / "home/.workbuddy-ai/skills"), opencode_paths)
+        self.assertNotIn(str(self.root / "home/.dsh/skills"), opencode_paths)
+        self.assertNotIn(str(self.root / "home/.codex/skills"), opencode_paths)
+        shared_legacy = [r for r in rel.deduplicate_roots(adapters)
+                         if r.get("path") == str(self.root / "home/.agents/skills")]
+        self.assertEqual(len(shared_legacy), 1)
+        self.assertEqual(shared_legacy[0]["agent_ids"], ["codex", "dsh", "opencode", "workbuddy"])
+        claude_compat = [r for r in rel.deduplicate_roots(adapters)
+                         if r.get("path") == str(self.root / "home/.claude/skills")]
+        self.assertEqual(len(claude_compat), 1)
+        self.assertEqual(claude_compat[0]["agent_ids"], ["opencode"])
+        env_names = {root["resolver"] for root in workbuddy["local_skill_roots"] + workbuddy_ai["local_skill_roots"]}
+        self.assertTrue(all(not name.startswith("env:WORKBUDDY_CONFIG_DIR") for name in env_names))
+        dsh_env_names = {root["resolver"] for root in dsh["local_skill_roots"]}
+        self.assertTrue(all(not name.startswith("env:DSH_") for name in dsh_env_names))
+        opencode_resolvers = {root.get("path"): root["resolver"] for root in opencode["local_skill_roots"]}
+        self.assertEqual(
+            opencode_resolvers[str(self.root / "home/.config/opencode/skills")],
+            "home-relative:.config/opencode/skills",
+        )
+        # A root claimed by two Builders is attributed to both, independent of adapter config.
+        shared = str(self.root / "home/.shared/skills")
+        adapters_shared, _ = rel.load_adapters(
+            ROOT, [f"codex={shared}", f"workbuddy={shared}"], {"HOME": str(self.root / "home")}
+        )
+        shared_roots = [r for r in rel.deduplicate_roots(adapters_shared)
+                        if set(r.get("agent_ids", [])) == {"codex", "workbuddy"}]
+        self.assertGreaterEqual(len(shared_roots), 1)
+        self.assertIn(shared, {root.get("path") for root in shared_roots})
+        self.assertTrue(all(root["agent_ids"] == ["codex", "workbuddy"] for root in shared_roots))
 
+    def test_opencode_xdg_root_fallback_and_repair(self):
+        home = self.root / "home"
+        xdg = self.root / "xdg"
+        adapters, issues = rel.load_adapters(
+            ROOT, [], {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}
+        )
+        self.assertEqual(issues, [])
+        opencode = next(adapter for adapter in adapters if adapter["id"] == "opencode")
+        by_path = {root.get("path"): root for root in opencode["local_skill_roots"]}
+        xdg_root = xdg / "opencode/skills"
+        self.assertEqual(by_path[str(xdg_root)]["resolver"], "env:XDG_CONFIG_HOME/opencode/skills")
+        self.assertEqual(by_path[str(xdg_root)]["status"], "missing-root")
+        self.assertNotIn(str(home / ".config/opencode/skills"), by_path)
+
+        adapters_default, _ = rel.load_adapters(ROOT, [], {"HOME": str(home)})
+        opencode_default = next(adapter for adapter in adapters_default if adapter["id"] == "opencode")
+        default_by_path = {root.get("path"): root for root in opencode_default["local_skill_roots"]}
+        self.assertEqual(
+            default_by_path[str(home / ".config/opencode/skills")]["resolver"],
+            "home-relative:.config/opencode/skills",
+        )
+        self.assertNotIn(str(xdg_root), default_by_path)
+
+        bad_resolvers = (
+            {"type": "env", "name": "XDG_CONFIG_HOME", "path": "../escape"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "path": "/absolute"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "path": "opencode\\skills"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "default_home": "../escape"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "default_home": None},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "default_home": ".config\\opencode\\skills"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "required": True,
+             "default_home": ".config/opencode/skills"},
+            {"type": "env", "name": "XDG_CONFIG_HOME", "required": True, "default_home": None},
+            {"type": "home-relative", "path": ".opencode\\skills"},
+        )
+        bad_platform = self.project / "platforms/opencode-invalid"
+        bad_platform.mkdir()
+        (bad_platform / "CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
+        for bad in bad_resolvers:
+            with self.subTest(resolver=bad), self.assertRaises(rel.RelationshipError):
+                rel.validate_resolver(bad, "root", {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)})
+            (bad_platform / "adapter.json").write_text(json.dumps({
+                "schema_version": 1, "id": "opencode-invalid", "version": "1.0.0",
+                "artifact_version": "0.1.0", "skills_path": ".",
+                "local_skill_roots": [bad],
+            }))
+            with self.subTest(resolver=bad), self.assertRaises(builder.BuildError):
+                builder.read_adapter("opencode-invalid")
+        shutil.rmtree(bad_platform)
+
+        platform = self.project / "platforms/opencode"
+        platform.mkdir()
+        (platform / "adapter.json").write_text(json.dumps({
+            "schema_version": 1, "id": "opencode", "version": "1.0.0",
+            "artifact_version": "0.1.0", "skills_path": ".",
+            "skill_append": "SKILL.append.md",
+            "local_skill_roots": [{
+                "type": "env", "name": "XDG_CONFIG_HOME",
+                "path": "opencode/skills", "default_home": ".config/opencode/skills",
+            }],
+        }))
+        (platform / "CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
+        shutil.copy2(ROOT / "platforms/opencode/SKILL.append.md", platform / "SKILL.append.md")
+        builder.build("opencode", [], None, False)
+        built = self.project / "dist/opencode/alpha"
+        built_text = (built / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("## OpenCode Build Adaptation", built_text)
+        self.assertIn("@alpha", built_text)
+        install = xdg_root / "alpha"
+        install.parent.mkdir(parents=True)
+        shutil.copytree(built, install)
+        (install / "LOCAL.txt").write_text("preserve")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:opencode": {
+                "kind": "local", "agent_id": "opencode", "path": str(install),
+            }
+        }
+        self.save()
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}):
+            code, result = self.run_cli(
+                "repair-agent-install", "alpha", "--agent", "opencode", "--discard-local-changes"
+            )
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "reinstalled")
+        self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
+        self.assertFalse((install / "LOCAL.txt").exists())
+
+    def test_workbuddy_editions_select_distinct_repair_targets(self):
+        china = self.root / "home/.workbuddy/skills/alpha"
+        intl = self.root / "home/.workbuddy-ai/skills/alpha"
+        china.mkdir(parents=True)
+        intl.mkdir(parents=True)
+        group = {
+            "locations": {
+                "local:workbuddy": {"kind": "local", "agent_id": "workbuddy", "path": str(china)},
+                "local:workbuddy-ai": {"kind": "local", "agent_id": "workbuddy-ai", "path": str(intl)},
+            }
+        }
+        adapters, _ = rel.load_adapters(ROOT, [], {"HOME": str(self.root / "home")})
+        roots = rel.deduplicate_roots(adapters)
+        china_id, china_path = sync.registered_agent_install(group, "workbuddy", roots)
+        intl_id, intl_path = sync.registered_agent_install(group, "workbuddy-ai", roots)
+        self.assertEqual(china_id, "local:workbuddy")
+        self.assertEqual(intl_id, "local:workbuddy-ai")
+        self.assertEqual(china_path, china.expanduser().absolute())
+        self.assertEqual(intl_path, intl.expanduser().absolute())
+        merged = {
+            "locations": {
+                "local:workbuddy-a": {"kind": "local", "agent_id": "workbuddy", "path": str(china)},
+                "local:workbuddy-b": {"kind": "local", "agent_id": "workbuddy", "path": str(intl)},
+            }
+        }
+        with self.assertRaisesRegex(SystemExit, "multiple registered local installs for Agent 'workbuddy'"):
+            sync.registered_agent_install(merged, "workbuddy", roots)
+        report = {
+            "generated_at": "2026-09-17T00:00:00Z",
+            "project": {"id": "skill", "root": "/projects/skill"},
+            "summary": {"skill_count": 1},
+            "skills": [{
+                "sync_id": "alpha",
+                "portable": {"path": "/projects/skill/skills/alpha", "core_version": "1.0.0"},
+                "local_installs": [
+                    {"agent_id": "workbuddy", "path": str(china), "statuses": ["synced"]},
+                    {"agent_id": "workbuddy-ai", "path": str(intl), "statuses": ["stale"]},
+                ],
+                "locations": [],
+                "agent_builds": {
+                    "workbuddy": {
+                        "present": True, "core_version": "1.0.0",
+                        "adapter_version": "1.1.1", "artifact_version": "0.1.0",
+                    },
+                    "workbuddy-ai": {
+                        "present": True, "core_version": "1.0.0",
+                        "adapter_version": "1.0.0", "artifact_version": "0.1.0",
+                    },
+                },
+                "statuses": ["synced", "stale"],
+            }],
+            "unlinked_local_skills": [],
+            "issues": [],
+            "scan_sources": [],
+            "agent_builders": [
+                {"id": "workbuddy", "adapter_version": "1.1.1", "artifact_version": "0.1.0"},
+                {"id": "workbuddy-ai", "adapter_version": "1.0.0", "artifact_version": "0.1.0"},
+            ],
+        }
+        markdown = rel.markdown_report(report)
+        self.assertIn("| workbuddy | workbuddy-ai |", markdown)
+        self.assertIn("local `synced`", markdown)
+        self.assertIn("local `stale`", markdown)
+
+    def _write_workbuddy_edition_adapters(self):
+        for agent_id, relatives in (
+            ("workbuddy", (".workbuddy/skills", ".agents/skills")),
+            ("workbuddy-ai", (".workbuddy-ai/skills",)),
+        ):
+            adapter = self.project / "platforms" / agent_id
+            adapter.mkdir(parents=True, exist_ok=True)
+            (adapter / "adapter.json").write_text(json.dumps({
+                "id": agent_id, "schema_version": 1, "version": "1.0.0", "artifact_version": "1.0.0",
+                "skills_path": ".",
+                "local_skill_roots": [{"type": "home-relative", "path": relative} for relative in relatives],
+            }))
+
+    def test_link_location_replace_retargets_mislabeled_workbuddy_install(self):
+        self._write_workbuddy_edition_adapters()
+        china = self.root / "home/.workbuddy/skills/alpha"
+        intl = self.root / "home/.workbuddy-ai/skills/alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", china)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", intl)
+        (intl / "LOCAL.txt").write_text("preserve")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(intl),
+            }
+        }
+        self.save()
+        retag = ("link-location", "alpha", "--location-id", "local:workbuddy-ai", "--kind", "local",
+                 "--agent-id", "workbuddy-ai", "--path", str(intl))
+        same_id = ("link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+                   "--agent-id", "workbuddy-ai", "--path", str(intl))
+        self.assert_rejected_preserving_state(retag, "path is already registered as 'local:workbuddy'", intl)
+        self.assert_rejected_preserving_state(same_id, "already exists with different data", intl)
+        self.assert_rejected_preserving_state(
+            ("link-location", "alpha", "--location-id", "local:workbuddy-ai", "--kind", "local",
+             "--agent-id", "workbuddy-ai", "--path", str(china), "--replace"),
+            "outside the workbuddy-ai adapter roots", china, intl)
+        self.assert_rejected_preserving_state(retag, "path is already registered as 'local:workbuddy'", intl)
+        snapshots = self.snapshot_names()
+        code, registered = self.run_cli(*retag, "--replace")
+        self.assertEqual(code, 0)
+        self.assertEqual(registered["location"]["agent_id"], "workbuddy-ai")
+        self.assertEqual(registered["location"]["derived_from"], "build:workbuddy-ai")
+        self.assertEqual(registered["retired_location_ids"], ["local:workbuddy"])
+        self.assertTrue(registered["replaced"])
+        self.assertEqual((intl / "LOCAL.txt").read_text(), "preserve")
+        self.assertEqual(self.snapshot_names(), snapshots)
+        locations = sync.load_registry(self.state)["groups"]["alpha"]["locations"]
+        self.assertNotIn("local:workbuddy", locations)
+        self.assertEqual(locations["local:workbuddy-ai"]["agent_id"], "workbuddy-ai")
+        adapters, issues = rel.load_adapters(self.project, [])
+        self.assertFalse(issues)
+        roots = [{"path": root["path"], "agent_id": adapter["id"]}
+                 for adapter in adapters for root in adapter["local_skill_roots"] if root.get("path")]
+        location_id, target = sync.registered_agent_install(
+            sync.load_registry(self.state)["groups"]["alpha"], "workbuddy-ai", roots)
+        self.assertEqual(location_id, "local:workbuddy-ai")
+        self.assertEqual(target, intl.expanduser().absolute())
+        with self.assertRaisesRegex(SystemExit, "no registered local install for Agent 'workbuddy'"):
+            sync.registered_agent_install(sync.load_registry(self.state)["groups"]["alpha"], "workbuddy", roots)
+        code, again = self.run_cli(*retag)
+        self.assertEqual(code, 0)
+        self.assertFalse(again["replaced"])
+        self.assertEqual(again["retired_location_ids"], [])
+        self.assertEqual((intl / "LOCAL.txt").read_text(), "preserve")
+        self.assertEqual(self.snapshot_names(), snapshots)
+
+        (china / "LOCAL.txt").write_text("china-preserve")
+        code, china_result = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(china), "--replace")
+        self.assertEqual(code, 0)
+        self.assertEqual(china_result["location"]["agent_id"], "workbuddy")
+        self.assertEqual(china_result["retired_location_ids"], [])
+        self.assertEqual((china / "LOCAL.txt").read_text(), "china-preserve")
+        self.assertEqual((intl / "LOCAL.txt").read_text(), "preserve")
+        locations = sync.load_registry(self.state)["groups"]["alpha"]["locations"]
+        self.assertEqual(locations["local:workbuddy-ai"]["path"], sync.normalized_absolute(intl))
+
+    def test_link_location_replace_preserves_identity_and_rollback(self):
+        self._write_workbuddy_edition_adapters()
+        legacy = self.root / "home/.agents/skills/alpha"
+        product = self.root / "home/.workbuddy/skills/alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", legacy)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", product)
+        (legacy / "LOCAL.txt").write_text("legacy-restore")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy:abc123", "path": str(legacy),
+            }
+        }
+        self.save()
+        adapters, issues = rel.load_adapters(self.project, [])
+        self.assertFalse(issues)
+        roots = [{"path": root["path"], "agent_id": adapter["id"]}
+                 for adapter in adapters for root in adapter["local_skill_roots"] if root.get("path")]
+        location_id, target = sync.registered_agent_install(
+            self.registry["groups"]["alpha"], "workbuddy", roots)
+        self.assertEqual(location_id, "local:workbuddy")
+        self.assertEqual(target, legacy.expanduser().absolute())
+        snapshot_id = sync.create_agent_install_snapshot(
+            self.state, "alpha", "workbuddy", legacy,
+            {"build_id": "build:workbuddy:abc123", "output_digest": rel.digest_tree(legacy)})
+        self.registry["groups"]["alpha"].setdefault("snapshots", []).append(snapshot_id)
+        self.save()
+        (legacy / "LOCAL.txt").write_text("changed-after-snapshot")
+
+        duplicate = ("link-location", "alpha", "--location-id", "local:workbuddy-legacy",
+                     "--kind", "local", "--agent-id", "workbuddy", "--path", str(legacy))
+        self.assert_rejected_preserving_state(duplicate, "path is already registered as 'local:workbuddy'", legacy)
+        self.assert_rejected_preserving_state(
+            ("link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "project",
+             "--project-id", "app", "--path", str(legacy), "--replace"),
+            "cannot change location kind", legacy)
+        intl = self.root / "home/.workbuddy-ai/skills/alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", intl)
+        self.assert_rejected_preserving_state(
+            ("link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+             "--agent-id", "workbuddy-ai", "--path", str(intl), "--replace"),
+            "cannot change agent_id", legacy, product, intl)
+
+        code, keep = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(legacy), "--replace")
+        self.assertEqual(code, 0)
+        self.assertEqual(keep["location"]["derived_from"], "build:workbuddy:abc123")
+        self.assertFalse(keep["replaced"])
+        self.assertEqual(keep["rewritten_snapshot_ids"], [])
+
+        code, migrated = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(product), "--replace")
+        self.assertEqual(code, 0)
+        self.assertTrue(migrated["replaced"])
+        self.assertEqual(migrated["location"]["agent_id"], "workbuddy")
+        self.assertEqual(migrated["location"]["path"], sync.normalized_absolute(product))
+        self.assertEqual(migrated["location"]["derived_from"], "build:workbuddy:abc123")
+        self.assertEqual(migrated["rewritten_snapshot_ids"], [snapshot_id])
+        self.assertEqual((legacy / "LOCAL.txt").read_text(), "changed-after-snapshot")
+        manifest = json.loads((self.state / "snapshots/alpha" / snapshot_id / "manifest.json").read_text())
+        self.assertEqual(manifest["agent_id"], "workbuddy")
+        self.assertEqual(manifest["original_path"], sync.normalized_absolute(product))
+        self.assertTrue((self.state / "snapshots/alpha" / snapshot_id / "local-workbuddy").is_dir())
+
+        (product / "LOCAL.txt").write_text("product-current")
+        code, rolled = self.run_cli("rollback", "alpha", "--snapshot", snapshot_id, "--roles", "local")
+        self.assertEqual(code, 0)
+        self.assertEqual((product / "LOCAL.txt").read_text(), "legacy-restore")
+        self.assertEqual(rolled["rolled_back_to"], snapshot_id)
+
+    def test_snapshot_retag_preflights_all_matches_before_mutation(self):
+        snapshots_dir = self.state / "snapshots/alpha"
+        first = snapshots_dir / "20260101T000000Z"
+        second = snapshots_dir / "20260101T000001Z"
+        for snapshot_dir in (first, second):
+            snapshot_dir.mkdir(parents=True)
+            (snapshot_dir / "manifest.json").write_text(json.dumps({
+                "operation": "repair-agent-install",
+                "group": "alpha",
+                "agent_id": "workbuddy",
+                "original_path": sync.normalized_absolute(self.target),
+            }))
+        (first / "local-workbuddy").mkdir()
+        before_manifest = (first / "manifest.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "missing payload local-workbuddy"):
+            sync.rewrite_agent_install_snapshots(
+                self.state, "alpha", old_agent="workbuddy", new_agent="workbuddy-ai",
+                old_path=self.target, new_path=self.target,
+            )
+        self.assertEqual((first / "manifest.json").read_bytes(), before_manifest)
+        self.assertTrue((first / "local-workbuddy").is_dir())
+        self.assertFalse((first / "local-workbuddy-ai").exists())
+
+    def test_link_location_replace_rolls_back_snapshots_when_registry_save_fails(self):
+        self._write_workbuddy_edition_adapters()
+        legacy = self.root / "home/.agents/skills/alpha"
+        product = self.root / "home/.workbuddy/skills/alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", legacy)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", product)
+        (legacy / "LOCAL.txt").write_text("restore-after-save-failure")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy:abc123", "path": str(legacy),
+            }
+        }
+        self.save()
+        snapshot_id = sync.create_agent_install_snapshot(
+            self.state, "alpha", "workbuddy", legacy,
+            {"build_id": "build:workbuddy:abc123", "output_digest": rel.digest_tree(legacy)},
+        )
+        self.registry = sync.load_registry(self.state)
+        self.registry["groups"]["alpha"].setdefault("snapshots", []).append(snapshot_id)
+        self.save()
+        registry_before = (self.state / "registry.json").read_bytes()
+        snapshot_dir = self.state / "snapshots/alpha" / snapshot_id
+        manifest_before = (snapshot_dir / "manifest.json").read_bytes()
+
+        with patch.object(sync, "save_registry", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.run_cli(
+                    "link-location", "alpha", "--location-id", "local:workbuddy",
+                    "--kind", "local", "--agent-id", "workbuddy", "--path", str(product),
+                    "--replace",
+                )
+
+        self.assertEqual((self.state / "registry.json").read_bytes(), registry_before)
+        self.assertEqual((snapshot_dir / "manifest.json").read_bytes(), manifest_before)
+        self.assertTrue((snapshot_dir / "local-workbuddy").is_dir())
+        self.assertFalse((snapshot_dir / "local-workbuddy-ai").exists())
+
+        code, migrated = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(product), "--replace",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(migrated["rewritten_snapshot_ids"], [snapshot_id])
+        (product / "LOCAL.txt").write_text("current")
+        self.assertEqual(
+            self.run_cli("rollback", "alpha", "--snapshot", snapshot_id, "--roles", "local")[0],
+            0,
+        )
+        self.assertEqual((product / "LOCAL.txt").read_text(), "restore-after-save-failure")
+
+    def test_multi_source_snapshot_preflight_failure_restores_earlier_source(self):
+        self._write_workbuddy_edition_adapters()
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        adapter_data = json.loads(codex_adapter.read_text())
+        adapter_data["local_skill_roots"] = [
+            {"type": "home-relative", "path": ".agents/skills"},
+            {"type": "home-relative", "path": ".codex/skills"},
+        ]
+        codex_adapter.write_text(json.dumps(adapter_data))
+        legacy = self.root / "home/.agents/skills/alpha"
+        official = self.root / "home/.codex/skills/alpha"
+        legacy.parent.mkdir(parents=True)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", legacy)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", official)
+        (official / "LOCAL.txt").write_text("codex-snapshot")
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:codex": {
+                "kind": "local", "agent_id": "codex",
+                "derived_from": "build:codex", "path": str(official),
+            },
+            "local:codex-legacy": {
+                "kind": "local", "agent_id": "codex",
+                "derived_from": "build:codex", "path": str(legacy),
+            },
+        }
+        self.save()
+        snapshot_id = sync.create_agent_install_snapshot(
+            self.state, "alpha", "codex", official,
+            {"build_id": "build:codex", "output_digest": rel.digest_tree(official)},
+        )
+        broken = self.state / "snapshots/alpha/20200101T000000Z"
+        broken.mkdir()
+        (broken / "manifest.json").write_text(json.dumps({
+            "operation": "repair-agent-install",
+            "group": "alpha",
+            "agent_id": "codex",
+            "original_path": sync.normalized_absolute(legacy),
+        }) + "\n")
+        self.registry = sync.load_registry(self.state)
+        self.registry["groups"]["alpha"].setdefault("snapshots", []).append(snapshot_id)
+        self.save()
+        registry_before = (self.state / "registry.json").read_bytes()
+        manifest_path = self.state / "snapshots/alpha" / snapshot_id / "manifest.json"
+        manifest_before = manifest_path.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "missing payload local-codex"):
+            self.run_cli(
+                "link-location", "alpha", "--location-id", "local:codex-legacy", "--kind", "local",
+                "--agent-id", "codex", "--path", str(official), "--replace",
+            )
+        self.assertEqual((self.state / "registry.json").read_bytes(), registry_before)
+        self.assertEqual(manifest_path.read_bytes(), manifest_before)
+        self.assertTrue((self.state / "snapshots/alpha" / snapshot_id / "local-codex").is_dir())
+        kept = sync.load_registry(self.state)
+        kept["groups"]["alpha"]["locations"].pop("local:codex-legacy")
+        sync.save_registry(self.state, kept)
+        (official / "LOCAL.txt").write_text("changed")
+        self.assertEqual(
+            self.run_cli("rollback", "alpha", "--snapshot", snapshot_id, "--roles", "local")[0], 0)
+        self.assertEqual((official / "LOCAL.txt").read_text(), "codex-snapshot")
+
+    def test_same_agent_path_replace_moves_matching_legacy_role(self):
+        self._write_workbuddy_edition_adapters()
+        legacy = self.root / "home/.agents/skills/alpha"
+        product = self.root / "home/.workbuddy/skills/alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", legacy)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", product)
+        self.registry["groups"]["alpha"]["roles"]["local"] = str(legacy)
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(legacy),
+            }
+        }
+        self.save()
+        code, migrated = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(product), "--replace")
+        self.assertEqual(code, 0)
+        group = sync.load_registry(self.state)["groups"]["alpha"]
+        self.assertEqual(group["roles"]["local"], sync.normalized_absolute(product))
+        self.assertEqual(group["locations"]["local:workbuddy"]["path"], sync.normalized_absolute(product))
+        adapters, issues = rel.load_adapters(self.project, [])
+        self.assertFalse(issues)
+        roots = [{"path": root["path"], "agent_id": adapter["id"]}
+                 for adapter in adapters for root in adapter["local_skill_roots"] if root.get("path")]
+        location_id, target = sync.registered_agent_install(group, "workbuddy", roots)
+        self.assertEqual(location_id, "local:workbuddy")
+        self.assertEqual(target, product.expanduser().absolute())
+
+    def _adapter_roots(self):
+        adapters, issues = rel.load_adapters(self.project, [])
+        self.assertFalse(issues)
+        return [
+            {"path": root["path"], "agent_id": adapter["id"]}
+            for adapter in adapters
+            for root in adapter["local_skill_roots"]
+            if root.get("path")
+        ]
+
+    def test_shared_legacy_role_stays_when_another_agent_resolves_it(self):
+        self._write_workbuddy_edition_adapters()
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text())
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".agents/skills"})
+        codex_adapter.write_text(json.dumps(codex_data))
+        workbuddy_adapter = self.project / "platforms/workbuddy/adapter.json"
+        workbuddy_data = json.loads(workbuddy_adapter.read_text())
+        workbuddy_data["skills_path"] = "skills"
+        workbuddy_adapter.write_text(json.dumps(workbuddy_data))
+        (self.project / "platforms/workbuddy/CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
+        (self.project / "platforms/workbuddy-ai/CHANGELOG.md").write_text("## [1.0.0] - 2026-09-08\n")
+        builder.build("codex", [], None, True)  # Adapter input changed; refresh its fingerprint.
+        builder.build("workbuddy", [], None, False)
+        legacy = self.root / "home/.agents/skills/alpha"
+        product = self.root / "home/.workbuddy/skills/alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", legacy)
+        shutil.copytree(self.project / "dist/workbuddy/skills/alpha", product)
+        self.registry["groups"]["alpha"]["roles"]["local"] = str(legacy)
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(legacy),
+            }
+        }
+        self.save()
+        roots = self._adapter_roots()
+        group = self.registry["groups"]["alpha"]
+        self.assertEqual(sync.registered_agent_install(group, "codex", roots)[1], legacy.expanduser().absolute())
+        self.assertEqual(sync.registered_agent_install(group, "workbuddy", roots)[1], legacy.expanduser().absolute())
+        code, repaired = self.run_cli("repair-agent-install", "alpha", "--agent", "codex")
+        self.assertEqual(code, 0)
+        self.assertEqual(repaired["status"], "already-current")
+        self.assertEqual(Path(repaired["target_path"]), legacy.expanduser().absolute())
+
+        (legacy / "LOCAL.txt").write_text("legacy-snap")
+        (product / "LOCAL.txt").write_text("product-live")
+        role_snapshot = sync.create_snapshot(self.state, "alpha", sync.load_registry(self.state)["groups"]["alpha"], "pre-migration", None)
+        codex_snapshot = sync.create_agent_install_snapshot(
+            self.state, "alpha", "codex", legacy,
+            {"build_id": "build:codex", "output_digest": rel.digest_tree(legacy)},
+        )
+        (legacy / "LOCAL.txt").write_text("legacy-live")
+        code, migrated = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(product), "--replace")
+        self.assertEqual(code, 0)
+        self.assertTrue(migrated["replaced"])
+        group = sync.load_registry(self.state)["groups"]["alpha"]
+        self.assertEqual(group["roles"]["local"], sync.normalized_absolute(legacy))
+        self.assertEqual(group["locations"]["local:workbuddy"]["path"], sync.normalized_absolute(product))
+        self.assertEqual(group["locations"]["local:codex"]["path"], sync.normalized_absolute(legacy))
+        roots = self._adapter_roots()
+        self.assertEqual(sync.registered_agent_install(group, "codex", roots)[1], legacy.expanduser().absolute())
+        self.assertEqual(sync.registered_agent_install(group, "workbuddy", roots)[1], product.expanduser().absolute())
+        code, codex_again = self.run_cli(
+            "repair-agent-install", "alpha", "--agent", "codex", "--discard-local-changes")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(codex_again["target_path"]), legacy.expanduser().absolute())
+        code, workbuddy_repair = self.run_cli(
+            "repair-agent-install", "alpha", "--agent", "workbuddy", "--discard-local-changes")
+        self.assertEqual(code, 0)
+        self.assertEqual(workbuddy_repair["status"], "reinstalled")
+        self.assertEqual(Path(workbuddy_repair["target_path"]), product.expanduser().absolute())
+
+        (legacy / "LOCAL.txt").write_text("legacy-live")
+        (product / "LOCAL.txt").write_text("product-live")
+        code, rolled = self.run_cli("rollback", "alpha", "--snapshot", codex_snapshot, "--roles", "local")
+        self.assertEqual(code, 0)
+        self.assertEqual((legacy / "LOCAL.txt").read_text(), "legacy-snap")
+        self.assertEqual((product / "LOCAL.txt").read_text(), "product-live")
+        (legacy / "LOCAL.txt").write_text("legacy-after")
+        (product / "LOCAL.txt").write_text("product-after")
+        code, role_rolled = self.run_cli("rollback", "alpha", "--snapshot", role_snapshot, "--roles", "local")
+        self.assertEqual(code, 0)
+        self.assertEqual(role_rolled["restored_roles"], ["local"])
+        self.assertEqual((legacy / "LOCAL.txt").read_text(), "legacy-snap")
+        self.assertEqual((product / "LOCAL.txt").read_text(), "product-after")
+
+    def test_legacy_role_does_not_follow_migration_into_other_agent_root(self):
+        self._write_workbuddy_edition_adapters()
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text())
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".agents/skills"})
+        codex_adapter.write_text(json.dumps(codex_data))
+        legacy = self.root / "home/.workbuddy/skills/alpha"
+        codex_root = self.root / "home/.agents/skills/alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", legacy)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", codex_root)
+        self.registry["groups"]["alpha"]["roles"]["local"] = str(legacy)
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(legacy),
+            }
+        }
+        self.save()
+        code, migrated = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(codex_root), "--replace")
+        self.assertEqual(code, 0)
+        self.assertTrue(migrated["replaced"])
+        group = sync.load_registry(self.state)["groups"]["alpha"]
+        self.assertEqual(group["roles"]["local"], sync.normalized_absolute(legacy))
+        self.assertEqual(group["locations"]["local:workbuddy"]["path"], sync.normalized_absolute(codex_root))
+
+    def test_distinct_explicit_and_legacy_local_paths_remain_ambiguous(self):
+        self._write_workbuddy_edition_adapters()
+        legacy = self.root / "home/.workbuddy/skills/alpha"
+        explicit = self.root / "home/.agents/skills/alpha"
+        for path in (legacy, explicit):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(self.project / "dist/codex/skills/alpha", path)
+        self.registry["groups"]["alpha"]["roles"]["local"] = str(legacy)
+        self.save()
+
+        code, registered = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy-explicit",
+            "--kind", "local", "--agent-id", "workbuddy", "--path", str(explicit),
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(registered["replaced"])
+        group = sync.load_registry(self.state)["groups"]["alpha"]
+        roots = self._adapter_roots()
+        with self.assertRaisesRegex(
+            SystemExit, "multiple registered local installs for Agent 'workbuddy'"
+        ):
+            sync.registered_agent_install(group, "workbuddy", roots)
+
+    def test_unlink_location_unblocks_different_kind_same_path_registration(self):
+        path = self.target
+        code, project = self.run_cli(
+            "link-location", "alpha", "--location-id", "project:app", "--kind", "project",
+            "--project-id", "app", "--path", str(path),
+        )
+        self.assertEqual(code, 0)
+        registry_before = (self.state / "registry.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "path is already registered"):
+            self.run_cli(
+                "link-location", "alpha", "--location-id", "local:codex", "--kind", "local",
+                "--agent-id", "codex", "--path", str(path),
+            )
+        self.assertEqual((self.state / "registry.json").read_bytes(), registry_before)
+        code, removed = self.run_cli(
+            "unlink-location", "alpha", "--location-id", "project:app",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(removed["location_id"], "project:app")
+        code, registered = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:codex", "--kind", "local",
+            "--agent-id", "codex", "--path", str(path),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(registered["location"]["agent_id"], "codex")
+
+    def test_snapshot_rewrite_retries_undo_when_inner_restore_fails(self):
+        self._write_workbuddy_edition_adapters()
+        legacy = self.root / "home/.agents/skills/alpha"
+        product = self.root / "home/.workbuddy/skills/alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", legacy)
+        shutil.copytree(self.project / "dist/codex/skills/alpha", product)
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:workbuddy": {
+                "kind": "local", "agent_id": "workbuddy",
+                "derived_from": "build:workbuddy", "path": str(legacy),
+            }
+        }
+        self.save()
+        manifests = {}
+        for name in ("20200101T000000Z", "20200101T000001Z"):
+            snapshot_dir = self.state / "snapshots/alpha" / name
+            snapshot_dir.mkdir(parents=True)
+            (snapshot_dir / "local-workbuddy").mkdir()
+            (snapshot_dir / "manifest.json").write_text(json.dumps({
+                "operation": "repair-agent-install",
+                "group": "alpha",
+                "agent_id": "workbuddy",
+                "original_path": sync.normalized_absolute(legacy),
+            }, indent=2, sort_keys=True) + "\n")
+            manifests[name] = (snapshot_dir / "manifest.json").read_bytes()
+        registry_before = (self.state / "registry.json").read_bytes()
+        text_calls = {"n": 0}
+        byte_calls = {"n": 0}
+        real_text = Path.write_text
+        real_bytes = Path.write_bytes
+
+        def write_text(target, data, *args, **kwargs):
+            if target.name == "manifest.json" and "snapshots" in target.parts:
+                text_calls["n"] += 1
+                if text_calls["n"] == 2:
+                    raise OSError("injected manifest write failure")
+            return real_text(target, data, *args, **kwargs)
+
+        def write_bytes(target, data):
+            if target.name == "manifest.json" and "snapshots" in target.parts:
+                byte_calls["n"] += 1
+                if byte_calls["n"] == 1:
+                    raise OSError("injected manifest restore failure")
+            return real_bytes(target, data)
+
+        with patch.object(Path, "write_text", write_text), patch.object(Path, "write_bytes", write_bytes):
+            with self.assertRaisesRegex(OSError, "injected manifest write failure"):
+                self.run_cli(
+                    "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+                    "--agent-id", "workbuddy", "--path", str(product), "--replace")
+        self.assertGreaterEqual(byte_calls["n"], 2)
+        self.assertEqual((self.state / "registry.json").read_bytes(), registry_before)
+        for name, original in manifests.items():
+            self.assertEqual((self.state / "snapshots/alpha" / name / "manifest.json").read_bytes(), original)
+        code, migrated = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(product), "--replace")
+        self.assertEqual(code, 0)
+        self.assertEqual(migrated["location"]["path"], sync.normalized_absolute(product))
 
     def test_cross_group_nested_install_preserved(self):
         nested = self.target / "nested/gamma"

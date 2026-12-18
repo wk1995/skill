@@ -6,9 +6,9 @@ Personal Skills is a monorepo for managing personal Agent Skills. Each Skill own
 
 ## Current State
 
-- Done: repository purpose, portable Skill conventions, declarative Codex and WorkBuddy adapters, deterministic Agent builds, and PR validation.
+- Done: repository purpose, portable Skill conventions, declarative Codex, WorkBuddy, WorkBuddy AI, DeepSeek Harness, and OpenCode adapters, deterministic Agent builds, and PR validation.
 - Planned: shared management packages, CLI, MCP server, installation, registry publishing, and release automation.
-- Not yet available: project-level executable commands. Commands shown in this README describe the target interface.
+- Available now: the Python catalog validator and Agent builder shown below. The project-level `skills ...` CLI commands remain planned interfaces.
 
 See [Agent Build Architecture](docs/agent-build-architecture.md) for the current adapter and version boundaries. The [original repository design](docs/superpowers/specs/2026-07-10-skill-management-architecture-design.md) remains as historical context.
 
@@ -52,7 +52,16 @@ skill/
 |   |   |-- adapter.json          # Adapter and artifact versions, output layout
 |   |   |-- SKILL.append.md       # Codex-wide generated instructions
 |   |   `-- root/.codex-plugin/plugin.json
-|   `-- workbuddy/
+|   |-- workbuddy/
+|   |   |-- adapter.json
+|   |   `-- SKILL.append.md
+|   |-- workbuddy-ai/
+|   |   |-- adapter.json
+|   |   `-- SKILL.append.md
+|   |-- dsh/
+|   |   |-- adapter.json
+|   |   `-- SKILL.append.md
+|   `-- opencode/
 |       |-- adapter.json
 |       `-- SKILL.append.md
 |-- scripts/
@@ -86,15 +95,24 @@ Every Skill has a companion README with usage and trigger guidance. This table i
 <!-- skills-catalog:start -->
 | Skill | Purpose | Documentation |
 | --- | --- | --- |
-| `android-code-release-train` | Orchestrate Android source code from a requirement branch through version-train integration, release promotion, default-branch synchronization, and an immutable source tag. Use for feature/bugfix branches, versioned dev and release PRs, code-readiness gates, version metadata, or source-release tags; do not use for APK/AAB/AAR builds, signing, packaging, or artifact uploads. | [README](skills/android-code-release-train/README.md) |
-| `build-pipeline-engineering` | Configure, validate, run, and troubleshoot reproducible distributable builds from an exact source ref, including CI environments, user-selected build variants, Android signing, APK/AAB/AAR or plugin packaging, output verification, manifests, checksums, and uploads. For variant-based builds default to release; for CI output default to GitHub Actions Artifacts. Do not use for requirement branches, PR integration, source version changes, or tag creation. | [README](skills/build-pipeline-engineering/README.md) |
+| `agent-client-projects` | Register local Git repositories and start requirements from an empty folder, a default parent or an existing project's repositories. New branches default to freshly fetched origin/main. Link the root and each worktree in Codex, Orca and WorkBuddy, audit and repair registrations, consolidate worktrees, and save or restore layouts. | [README](skills/agent-client-projects/README.md) |
+| `build-pipeline-engineering` | Configure, validate, run, and troubleshoot reproducible distributable builds from an exact source ref for Android, Windows, Linux, and plugins, including installer/package selection, CI, signing, runtime dependencies, verification, manifests, checksums, and uploads. For variant-based builds default to release; for CI output default to GitHub Actions Artifacts. Do not use for requirement branches, PR integration, source version changes, or tag creation. | [README](skills/build-pipeline-engineering/README.md) |
 | `choose-project-doc-location` | Choose paths for new or existing project documentation and organize document locations within a specified folder or project. Use for README, Wiki, PRDs, technical documents, and machine-readable state-machine specifications. Determine project ownership and recommend or apply suitable locations; do not manage document relationships, content schemas, or business semantics. | [README](skills/choose-project-doc-location/README.md) |
-| `sync-skills` | Use when linking, converting, synchronizing, inventorying, reporting, repairing Agent installs, versioning, auditing, or rolling back Skill copies across repository, project, machine-wide, or explicit external locations. | [README](skills/sync-skills/README.md) |
+| `email-management` | Manage selected QQ, NetEase, Gmail, Feishu and standard IMAP/SMTP mailboxes through existing CLI/MCP backends, with local-only account references, reading, search, drafts, authorized sending and basic management. Use for email-account setup and mailbox tasks; exclude mail-server administration and marketing campaigns. | [README](skills/email-management/README.md) |
+| `fork-repository-maintenance` | Plan adoption of existing forks, create selected-branch forks, manually synchronize same-name source branches while protecting an independent personal default branch, integrate upstream versions into personal work, and preserve or restore verified Git snapshots. Use for fork adoption and setup, source sync, personal fork upgrades, or code preservation; exclude ordinary Git operations, release trains, and Skill-copy synchronization. | [README](skills/fork-repository-maintenance/README.md) |
+| `git-commit-message` | Mandatory before every agent Git commit in any repository, including commit-and-push tasks, amend, message-file commits, and commits invoked through helpers. Check and normalize AI client/model attribution and optional machine/repository prefixes. Also use to configure policy or install its commit-msg hook; exclude read-only Git, staging alone, and push-only tasks. | [README](skills/git-commit-message/README.md) |
+| `pr-review-loop` | Review a specific pull request. Run the fix, commit, push, and re-review loop when the authenticated account is the pull-request author and either a project-scoped policy or Skill applies or a machine-wide policy lists the pull-request repository. The independent comment switch controls PR comments; max_rounds controls review cycles, with zero allowing one read-only review. Every posted comment carries the platform and model marker. The fix loop has review-cycle and retry limits. Use for requests to review a named pull request or continue its review. Do not use for a local-only report, a request forbidding both comments and code changes, or pull-request administration. | [README](skills/pr-review-loop/README.md) |
+| `runner-fleet` | Use Runner Fleet to check shared Windows, macOS and Ubuntu runners for a private GitHub repository, choose runs-on labels, prepare a workflow or diagnose a queued job or checkout timeout. | [README](skills/runner-fleet/README.md) |
+| `source-version-train` | Orchestrate source code from a requirement branch through a visible publish PR, a hidden release candidate, packaging and publish interfaces, and an immutable source tag. Use for feature/bugfix branches, dev and publish PRs, code gates, version metadata, or source tags; do not use to implement packaging or a publish destination. | [README](skills/source-version-train/README.md) |
+| `sync-skills` | Use when linking, converting, synchronizing, inventorying, generating offline HTML, Markdown and JSON reports, repairing Agent installs with source provenance and build freshness checks, versioning, auditing, or rolling back Skill copies across repository, project, machine-wide, or explicit external locations. | [README](skills/sync-skills/README.md) |
+| `test-workbench` | Manage a reusable web testing workbench with standardized cases, execution records and revision-bound summaries. Freeze explicitly selected round scope and prerequisite cases; coordinate dependencies, next-test guidance, environments, Issue evidence, web/native annotations and repeat testing, using GitHub Issues by default or repository files. Verify shared historical rounds against the delivered source. Connect exact CI packages and PR changes across platforms when requested; external publication requires an explicit request. | [README](skills/test-workbench/README.md) |
 <!-- skills-catalog:end -->
 
 ## Pull Request Review Gate
 
 Run `bash tests/pr-review-gate.sh origin/main` from a clean, committed worktree before declaring a PR ready, and follow the independent adversarial passes in the [PR review playbook](docs/pr-review-playbook.md). The `skill-catalog` required GitHub Actions check invokes the same gate before a PR can merge into `main`. It validates the complete PR diff and simulated merge, protects legacy `.skill-sync/` state until its [coordinated migration](docs/skill-sync-state-migration.md) is complete, rejects unexpected tracked ignored files, parses Python sources, and runs every repository validation test. New sync state defaults to an external XDG state directory. A green gate is necessary but does not replace path-identity, direct-entry-point, recursive-rule, dependency-degradation, and failure-state review. For internal branches it can still commit regenerated catalogs when `SKILL_CATALOG_TOKEN` is configured; fork PRs must commit both generated root READMEs themselves.
+
+The [Skill provenance regression suite](tests/skill-provenance.sh) groups the four review findings: report/repair freshness, artifact and snapshot execute bits, recursive exclusions, and publication/recovery failures. Run `bash tests/skill-provenance.sh` for focused checks. It is included in the required gate, and the `Skill provenance regressions` workflow also runs it with Python 3.10 on Ubuntu and macOS for PRs and default-branch pushes. The required `skill-catalog` job waits for both OS jobs. Explicit test IDs make missing regressions fail instead of silently running zero tests.
 
 ## Skill Structure And Versioning
 
@@ -255,7 +273,10 @@ Adapters are available now through the generic builder:
 python3 scripts/agent_build.py --list
 python3 scripts/agent_build.py --check
 python3 scripts/agent_build.py codex
+python3 scripts/agent_build.py dsh
+python3 scripts/agent_build.py opencode
 python3 scripts/agent_build.py workbuddy
+python3 scripts/agent_build.py workbuddy-ai
 ```
 
 The builder scans `platforms/` instead of using a hard-coded Agent list. A new Agent with repository-wide defaults therefore adds one `platforms/<agent>/` directory. Existing Skills need a matching `agent-builds/<agent>/` only when they require an exception.
@@ -285,15 +306,15 @@ The Codex plugin has its own artifact version, and the Codex adapter has its own
 The required [Versioning Policy](docs/versioning-policy.md) uses `MAJOR.MINOR.PATCH`:
 PATCH for compatible fixes and small optimizations, MINOR for compatible new
 capabilities, and MAJOR for breaking changes with migration evidence. Small fixes
-must not increase MAJOR. Increment one level once per release and reset lower
-levels. Behavior-neutral documentation and repository maintenance need no component
+must not increase MAJOR. Advance the selected level once per release, by one or
+more, and reset lower levels. Behavior-neutral documentation and repository maintenance need no component
 bump. CI enforces version formats, increments, and changelog declarations with
 `python3 scripts/version_guard.py --base <PR-base>`; compatibility claims still
 require review. Version validation applies now; packaging and publishing
 automation below remain planned.
 The `default-branch-version` workflow also validates the entire before/after
 change after a push or merge to the default branch, allowing only unchanged
-versions or one-step upgrades with lower parts reset.
+versions or same-level upgrades, including skipped numbers, with lower parts reset.
 
 - The single source of truth for a Skill version is `metadata.version` in `SKILL.md`.
 - `.changes/` records the affected Skill, bump level, and change summary.

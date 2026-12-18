@@ -30,10 +30,12 @@ from skill_relationships import (  # noqa: E402
     digest_tree as relationship_digest_tree,
     execution_modes,
     generate_and_write,
+    is_local_review_policy,
     load_adapters,
     normalized_absolute,
     read_builds,
 )
+from skill_provenance import git_source, ignored_input, input_digest, modes_match  # noqa: E402
 
 
 IGNORE_DIRS = {".git", "node_modules", "dist", "__pycache__", ".pytest_cache"}
@@ -123,12 +125,10 @@ def default_state_dir(
     return state_dir
 
 
-def should_ignore(path: Path) -> bool:
-    if path.name in IGNORE_FILES:
+def should_ignore(path: Path, root: Path | None = None, sync_id: str | None = None) -> bool:
+    if root is not None and is_local_review_policy(path, root, sync_id):
         return True
-    if path.suffix in BYTECODE_SUFFIXES:
-        return True
-    return any(part in IGNORE_DIRS for part in path.parts)
+    return ignored_input(path.relative_to(root) if root is not None else path)
 
 
 def require_skill_dir(path: str, role: str) -> Path:
@@ -142,7 +142,7 @@ def require_skill_dir(path: str, role: str) -> Path:
     return skill_dir
 
 
-def copy_skill_tree(source: Path, target: Path) -> None:
+def copy_skill_tree(source: Path, target: Path, sync_id: str | None = None) -> None:
     source_real = source.resolve()
     target_real = target.resolve()
     if paths_refer_to_same_location(source_real, target_real):
@@ -153,10 +153,18 @@ def copy_skill_tree(source: Path, target: Path) -> None:
         raise SystemExit(f"refusing to copy a skill from inside its target: {source_real} is inside {target_real}")
     if target.exists() and not target.is_dir():
         raise SystemExit(f"target exists and is not a directory: {target}")
+    if sync_id is None:
+        for candidate in (source, target):
+            if (candidate / "SKILL.md").is_file():
+                sync_id = read_skill_metadata(candidate).get("sync_id")
+                if sync_id:
+                    break
+        if sync_id is None and (source.name == "pr-review-loop" or target.name == "pr-review-loop"):
+            sync_id = "pr-review-loop"
     target.mkdir(parents=True, exist_ok=True)
 
     for child in target.iterdir():
-        if child.name in IGNORE_DIRS:
+        if should_ignore(child, target, sync_id) or child.name in IGNORE_DIRS:
             continue
         if child.is_dir():
             shutil.rmtree(child)
@@ -164,17 +172,17 @@ def copy_skill_tree(source: Path, target: Path) -> None:
             child.unlink()
 
     for item in source.iterdir():
-        if should_ignore(item):
+        if should_ignore(item, source, sync_id):
             continue
         destination = target / item.name
         if item.is_dir():
-            shutil.copytree(item, destination, ignore=ignore_names)
+            shutil.copytree(item, destination, ignore=lambda directory, names: ignore_names(directory, names, source, sync_id))
         else:
             shutil.copy2(item, destination)
 
 
-def iter_skill_files(path: Path) -> list[Path]:
-    return sorted(p for p in path.rglob("*") if p.is_file() and not should_ignore(p))
+def iter_skill_files(path: Path, sync_id: str | None = None) -> list[Path]:
+    return sorted(p for p in path.rglob("*") if p.is_file() and not should_ignore(p, path, sync_id))
 
 
 def is_relative_to(child: Path, parent: Path) -> bool:
@@ -259,18 +267,18 @@ def is_empty_dir(path: Path) -> bool:
     return path.is_dir() and not any(path.iterdir())
 
 
-def ignore_names(directory: str, names: list[str]) -> set[str]:
+def ignore_names(directory: str, names: list[str], root: Path | None = None, sync_id: str | None = None) -> set[str]:
     ignored: set[str] = set()
     for name in names:
         candidate = Path(directory) / name
-        if should_ignore(candidate):
+        if should_ignore(candidate, root, sync_id):
             ignored.add(name)
     return ignored
 
 
-def digest_skill_dir(path: Path) -> str:
+def digest_skill_dir(path: Path, sync_id: str | None = None) -> str:
     hasher = hashlib.sha256()
-    for file_path in iter_skill_files(path):
+    for file_path in iter_skill_files(path, sync_id):
         relative = file_path.relative_to(path).as_posix()
         hasher.update(relative.encode("utf-8"))
         hasher.update(b"\0")
@@ -468,7 +476,22 @@ def refresh_relationship_report(
         }
 
 
-def finish_mutation(args: argparse.Namespace, registry: dict[str, Any], result: dict[str, Any]) -> int:
+def finish_mutation(
+    args: argparse.Namespace,
+    registry: dict[str, Any],
+    result: dict[str, Any],
+    group: dict[str, Any] | None = None,
+    key: str | None = None,
+) -> int:
+    if group is not None and key is not None:
+        state_dir = Path(args.state_dir).expanduser().resolve()
+        if getattr(args, "prune_retired", False):
+            result.update(prune_retired_installs(
+                state_dir, key, group, project_root=relationship_project_root(args),
+            ))
+            group["updated_at"] = now_iso()
+            save_registry(state_dir, registry)
+        result.update(retired_install_state(group))
     code, report_result = refresh_relationship_report(args, registry)
     result.update(report_result)
     print(json.dumps(result, indent=2, sort_keys=True))
@@ -640,7 +663,7 @@ def build_member_state(group: dict[str, Any]) -> dict[str, dict[str, Any]]:
         state[role] = {
             "path": str(skill_dir),
             "url": remote_url,
-            "digest": digest_skill_dir(skill_dir),
+            "digest": digest_skill_dir(skill_dir, group.get("sync_id")),
             "content_updated_at": content_updated_at,
             "content_updated_at_source": "git" if git_latest_commit_at else "filesystem",
             "git_first_commit_at": git_first_commit_at,
@@ -649,6 +672,7 @@ def build_member_state(group: dict[str, Any]) -> dict[str, dict[str, Any]]:
             "name": metadata["name"],
             "sync_id": metadata["sync_id"],
             "version": metadata["version"],
+            "source": git_source(skill_dir),
         }
     return state
 
@@ -685,7 +709,7 @@ def create_snapshot(state_dir: Path, group_name: str, group: dict[str, Any], ope
 
     member_state = build_member_state(group)
     for role, info in member_state.items():
-        copy_skill_tree(Path(str(info["path"])), snapshot_dir / role)
+        copy_skill_tree(Path(str(info["path"])), snapshot_dir / role, group_id(group_name, group))
 
     manifest = {
         "group": group_name,
@@ -899,7 +923,7 @@ def command_convert(args: argparse.Namespace) -> int:
         group.setdefault("snapshots", []).append(snapshot_id)
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    copy_skill_tree(source, target)
+    copy_skill_tree(source, target, expected_id)
     operation_at = now_iso()
     group["last_convert"] = {
         "at": operation_at,
@@ -924,13 +948,20 @@ def command_status(args: argparse.Namespace) -> int:
     current = build_member_state(group)
     validate_group_members(group, current)
     digests = {info["digest"] for info in current.values()}
+    retired = retired_install_state(group)
     result = {
         "group": args.group,
         "sync_id": group_id(key, group),
         "name": group_name(key, group),
-        "clean": len(digests) <= 1 and not path_issues,
+        "clean": len(digests) <= 1 and not path_issues and not retired["orphaned_installs"],
         "members": current,
+        "registered_agent_installs": {location_id: location
+            for location_id, location in group.get("locations", {}).items()
+            if location.get("kind") == "local"},
         "path_issues": path_issues,
+        "retired_installs": retired["retired_installs"],
+        "retired_paths": retired["retired_paths"],
+        "orphaned_installs": retired["orphaned_installs"],
         "role_urls": group.get("role_urls", {}),
         "skill_urls": group.get("skill_urls", []),
     }
@@ -981,7 +1012,7 @@ def command_sync(args: argparse.Namespace) -> int:
         if role == source_role:
             continue
         differences_by_role[role] = summarize_diff(compare_skill_dirs(snapshot_dir / role, source_path))
-        copy_skill_tree(source_path, Path(str(info["path"])))
+        copy_skill_tree(source_path, Path(str(info["path"])), group_id(key, group))
 
     updated_roles = sorted(r for r in current if r != source_role)
     operation_at = now_iso()
@@ -1066,7 +1097,7 @@ def command_rollback(args: argparse.Namespace) -> int:
         if not source.is_dir():
             raise SystemExit(f"snapshot does not contain role: {role}")
         target = Path(group["roles"][role])
-        copy_skill_tree(source, target)
+        copy_skill_tree(source, target, group_id(key, group))
         restored.append(role)
 
     operation_at = now_iso()
@@ -1090,7 +1121,7 @@ def rollback_agent_install(args: argparse.Namespace, registry: dict[str, Any], k
     if args.roles and args.roles not in (["local"], [f"local-{agent_id}"]):
         raise SystemExit("Agent install snapshots restore only their local install")
     adapters, roots = adapter_roots_for_project(args)
-    _, target = registered_agent_install(group, agent_id, roots)
+    location_id, target = registered_agent_install(group, agent_id, roots)
     validate_agent_target(agent_id, target, adapters, roots)
     project_root = relationship_project_root(args)
     if path_is_within(target, project_root) or path_is_within(project_root, target):
@@ -1101,8 +1132,13 @@ def rollback_agent_install(args: argparse.Namespace, registry: dict[str, Any], k
     source = snapshot_dir / f"local-{agent_id}"
     validate_install_directory(source)
     expected_digest = manifest.get("original_digest")
-    if relationship_digest_tree(source) != expected_digest:
+    managed_digest = relationship_digest_tree(source, sync_id=group_id(key, group))
+    legacy_digest = relationship_digest_tree(source, sync_id=group_id(key, group), include_local_policy=True)
+    if expected_digest not in (managed_digest, legacy_digest):
         raise SystemExit("Agent install snapshot failed digest verification")
+    if ("original_modes" in manifest
+            and not modes_match(manifest["original_modes"], execution_modes(source, sync_id=group_id(key, group)))):
+        raise SystemExit("Agent install snapshot failed executable permission verification")
     original_id = read_skill_metadata(source).get("sync_id")
     if original_id not in (None, group_id(key, group)):
         raise SystemExit("snapshot metadata.sync_id conflicts with the group")
@@ -1110,21 +1146,36 @@ def rollback_agent_install(args: argparse.Namespace, registry: dict[str, Any], k
         raise SystemExit("snapshot and install must not overlap")
     if target.exists():
         validate_install_identity(target, group_id(key, group))
-    if (target.exists() and relationship_digest_tree(target) == expected_digest
-            and execution_modes(target) == execution_modes(source)):
+    def restore_provenance() -> bool:
+        location = group.get("locations", {}).get(location_id)
+        if location is None:
+            return False
+        previous = location.pop("provenance", None)
+        restored = manifest.get("original_provenance")
+        if isinstance(restored, dict):
+            location["provenance"] = restored
+        return previous != location.get("provenance")
+
+    if (target.exists() and relationship_digest_tree(target, sync_id=group_id(key, group)) == managed_digest
+            and execution_modes(target, sync_id=group_id(key, group)) == execution_modes(source, sync_id=group_id(key, group))):
+        if restore_provenance():
+            save_registry(Path(args.state_dir).expanduser().resolve(), registry)
         return finish_mutation(args, registry, {"group": key, "rolled_back_to": args.snapshot,
                                                "pre_rollback_snapshot": None, "status": "already-current"})
     state_dir = Path(args.state_dir).expanduser().resolve()
     undo = None
     if target.exists():
         undo = create_agent_install_snapshot(state_dir, key, agent_id, target,
-                                             {"build_id": f"build:{agent_id}", "output_digest": expected_digest})
+                                             {"build_id": f"build:{agent_id}", "output_digest": expected_digest,
+                                              "original_provenance": group.get("locations", {}).get(location_id, {}).get("provenance")})
     try:
-        atomic_install_build(source, target, original_id, expected_digest)
+        atomic_install_build(source, target, group_id(key, group), managed_digest,
+                             allow_missing_sync_id=original_id is None)
     except (OSError, SystemExit, RelationshipError) as error:
         raise SystemExit(f"{error}; recovery snapshot: {state_dir / 'snapshots' / key / undo if undo else snapshot_dir}") from error
     if undo:
         group.setdefault("snapshots", []).append(undo)
+    restore_provenance()
     group["last_rollback"] = {"at": now_iso(), "snapshot": args.snapshot,
                               "pre_rollback_snapshot": undo, "restored_roles": ["local"]}
     save_registry(state_dir, registry)
@@ -1267,8 +1318,9 @@ def choose_source(group: dict[str, Any], current: dict[str, dict[str, str | None
     if len(changed) > 1:
         raise SystemExit(f"conflict: multiple roles changed since last link/sync: {', '.join(sorted(changed))}; rerun with --source")
 
-    newest_role = max(current, key=lambda role: Path(str(current[role]["path"])).stat().st_mtime)
-    return newest_role
+    if len({info["digest"] for info in current.values()}) > 1:
+        raise SystemExit("conflict: divergent copies have no verified unique source; inspect diff/status and rerun with --source")
+    return "repo" if "repo" in current else sorted(current)[0]
 
 
 def choose_source_by_version_on_mainline(group: dict[str, Any], current: dict[str, dict[str, str | None]]) -> str | None:
@@ -1278,25 +1330,20 @@ def choose_source_by_version_on_mainline(group: dict[str, Any], current: dict[st
     repo_dir = Path(str(repo_path))
     current_branch = git_current_branch(repo_dir)
     default_branch = git_default_branch(repo_dir)
-    if current_branch not in {"master", default_branch}:
+    if not default_branch or current_branch != default_branch:
         return None
 
-    versions_by_role = {role: parse_version(info.get("version")) for role, info in current.items() if info.get("version")}
-    comparable = {role: version for role, version in versions_by_role.items() if version is not None}
-    if len(comparable) < 2 or len(set(comparable.values())) <= 1:
+    if len({info.get("version") for info in current.values()}) <= 1:
         return None
 
-    highest = max(comparable.values())
-    highest_roles = [role for role, version in comparable.items() if version == highest]
-    if len(highest_roles) == 1:
-        return highest_roles[0]
-
-    highest_digests = {current[role]["digest"] for role in highest_roles}
-    if len(highest_digests) == 1:
-        return sorted(highest_roles)[0]
+    if len({info["digest"] for info in current.values()}) == 1:
+        return "repo"
+    evidence = {role: {"version": info.get("version"), "digest": info.get("digest"),
+                       "path": info.get("path"), "source": info.get("source")}
+                for role, info in current.items()}
     raise SystemExit(
-        "conflict: multiple roles have the highest version with different digests: "
-        f"{', '.join(sorted(highest_roles))}; rerun with --source"
+        "conflict: version order does not establish release provenance or content freshness; "
+        "inspect the differences and rerun with --source: " + json.dumps(evidence, sort_keys=True)
     )
 
 
@@ -1338,11 +1385,19 @@ def command_relationships(args: argparse.Namespace) -> int:
         )
     except RelationshipError as error:
         raise SystemExit(str(error)) from error
+    retired: dict[str, list[dict[str, Any]]] = {"retired_installs": [], "orphaned_installs": []}
+    for registered_group in registry.get("groups", {}).values():
+        if isinstance(registered_group, dict):
+            state = retired_install_state(registered_group)
+            retired["retired_installs"].extend(state["retired_installs"])
+            retired["orphaned_installs"].extend(state["orphaned_installs"])
     result = {
         "report_status": "fresh",
         "report_paths": paths,
         "input_fingerprint": report["input_fingerprint"],
         "summary": report["summary"],
+        "retired_installs": retired["retired_installs"],
+        "orphaned_installs": retired["orphaned_installs"],
     }
     print(json.dumps(result, indent=2, sort_keys=True))
     if args.strict:
@@ -1350,7 +1405,7 @@ def command_relationships(args: argparse.Namespace) -> int:
             status not in {"synced", "project-only"}
             for skill in report["skills"]
             for status in skill["statuses"]
-        ) or bool(report["issues"] or report["unlinked_local_skills"])
+        ) or bool(report["issues"] or report["unlinked_local_skills"] or retired["orphaned_installs"])
         return 2 if non_clean else 0
     return 0
 
@@ -1391,8 +1446,330 @@ def validate_group_role_locations(registry: dict[str, Any], sync_id: str, group:
         validate_location_identity(registry, sync_id, Path(path))
 
 
+def compatible_derived_from(agent_id: str, value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    exact = f"build:{agent_id}"
+    return value == exact or value.startswith(f"{exact}:")
+
+
+def same_path_location_ids(locations: dict[str, Any], path: Path, skip_id: str) -> list[str]:
+    matches: list[str] = []
+    for location_id, recorded in locations.items():
+        if location_id == skip_id or not isinstance(recorded, dict) or not recorded.get("path"):
+            continue
+        if paths_refer_to_same_location(path, Path(str(recorded["path"]))):
+            matches.append(location_id)
+    return matches
+
+
+def preserved_derived_from(recorded: dict[str, Any] | None, agent_id: str) -> str:
+    if (
+        isinstance(recorded, dict)
+        and recorded.get("kind") == "local"
+        and recorded.get("agent_id") == agent_id
+        and compatible_derived_from(agent_id, recorded.get("derived_from"))
+    ):
+        return str(recorded["derived_from"])
+    return f"build:{agent_id}"
+
+
+def rewrite_agent_install_snapshots(
+    state_dir: Path,
+    group_key: str,
+    *,
+    old_agent: str,
+    new_agent: str,
+    old_path: Path,
+    new_path: Path,
+    changes: list[tuple[Path, bytes, Path, Path, bool]] | None = None,
+) -> list[str]:
+    if not isinstance(old_agent, str) or not SYNC_ID.fullmatch(old_agent):
+        return []
+    if not isinstance(new_agent, str) or not SYNC_ID.fullmatch(new_agent):
+        raise SystemExit("invalid Agent ID for snapshot rewrite")
+    snapshots_dir = state_dir / "snapshots" / group_key
+    if not snapshots_dir.is_dir():
+        return []
+    old_original = normalized_absolute(old_path)
+    new_original = normalized_absolute(new_path)
+    matches: list[tuple[Path, Path, dict[str, Any], Path, Path, bytes]] = []
+    for snapshot_dir in sorted(path for path in snapshots_dir.iterdir() if path.is_dir()):
+        if snapshot_dir.is_symlink():
+            continue
+        manifest_path = snapshot_dir / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict) or manifest.get("operation") != "repair-agent-install":
+            continue
+        if manifest.get("group") != group_key or manifest.get("agent_id") != old_agent:
+            continue
+        if manifest.get("original_path") != old_original:
+            continue
+        old_payload = snapshot_dir / f"local-{old_agent}"
+        new_payload = snapshot_dir / f"local-{new_agent}"
+        if not old_payload.is_dir():
+            raise SystemExit(
+                f"cannot rewrite snapshot {snapshot_dir.name}: missing payload local-{old_agent}"
+            )
+        if old_agent != new_agent and new_payload.exists() and not paths_refer_to_same_location(old_payload, new_payload):
+            raise SystemExit(
+                f"cannot rewrite snapshot {snapshot_dir.name}: payload local-{new_agent} already exists"
+            )
+        matches.append((
+            snapshot_dir,
+            manifest_path,
+            manifest,
+            old_payload,
+            new_payload,
+            manifest_path.read_bytes(),
+        ))
+
+    # Preflight every matching snapshot before changing any one of them. The
+    # registry is still unchanged at this point, so a malformed later snapshot
+    # must not leave earlier snapshots half-retagged.
+    rewritten: list[str] = []
+    moved: list[tuple[Path, Path]] = []
+    written: list[tuple[Path, bytes]] = []
+    changes_start = len(changes) if changes is not None else 0
+    try:
+        for snapshot_dir, manifest_path, manifest, old_payload, new_payload, original_bytes in matches:
+            moved_here = False
+            if old_agent != new_agent and not paths_refer_to_same_location(old_payload, new_payload):
+                old_payload.rename(new_payload)
+                moved.append((old_payload, new_payload))
+                moved_here = True
+            if manifest.get("agent_id") == new_agent and manifest.get("original_path") == new_original:
+                continue
+            written.append((manifest_path, original_bytes))
+            manifest["agent_id"] = new_agent
+            manifest["original_path"] = new_original
+            if changes is not None:
+                changes.append((manifest_path, original_bytes, old_payload, new_payload, moved_here))
+            manifest_path.write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            rewritten.append(snapshot_dir.name)
+    except BaseException as error:
+        restore_failures: list[str] = []
+        for manifest_path, original_bytes in reversed(written):
+            try:
+                manifest_path.write_bytes(original_bytes)
+            except OSError as restore_error:
+                restore_failures.append(f"restore {manifest_path}: {restore_error}")
+        for old_payload, new_payload in reversed(moved):
+            try:
+                if new_payload.exists() and not old_payload.exists():
+                    new_payload.rename(old_payload)
+            except OSError as restore_error:
+                restore_failures.append(f"restore {new_payload}: {restore_error}")
+        if restore_failures:
+            # The caller retries this same undo log. Dropping it here would
+            # leave an already rewritten snapshot after the failed replace.
+            raise OSError(str(error)) from OSError("; ".join(restore_failures))
+        if changes is not None:
+            del changes[changes_start:]
+        raise
+    return rewritten
+
+
+def restore_agent_install_snapshot_rewrites(
+    changes: list[tuple[Path, bytes, Path, Path, bool]],
+) -> None:
+    """Undo snapshot retagging when the accompanying registry commit fails."""
+    failures: list[str] = []
+    for manifest_path, original_bytes, old_payload, new_payload, moved in reversed(changes):
+        try:
+            manifest_path.write_bytes(original_bytes)
+        except OSError as error:
+            failures.append(f"restore {manifest_path}: {error}")
+        if moved:
+            try:
+                if new_payload.exists() and not old_payload.exists():
+                    new_payload.rename(old_payload)
+            except OSError as error:
+                failures.append(f"restore {new_payload}: {error}")
+    if failures:
+        raise OSError("; ".join(failures))
+
+
+def retired_install_records(group: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return well-formed retired install records; malformed entries are ignored."""
+    records = group.get("retired_installs")
+    if not isinstance(records, list):
+        return []
+    return [
+        dict(record) for record in records
+        if isinstance(record, dict)
+        and isinstance(record.get("path"), str) and record["path"]
+        and isinstance(record.get("agent_id"), str) and record["agent_id"]
+    ]
+
+
+def registered_local_install_paths(group: dict[str, Any]) -> list[Path]:
+    """Every path this group still manages for a local Agent install."""
+    paths: list[Path] = []
+    locations = group.get("locations")
+    if isinstance(locations, dict):
+        for location in locations.values():
+            if isinstance(location, dict) and location.get("kind") == "local" and location.get("path"):
+                paths.append(Path(str(location["path"])))
+    roles = group.get("roles")
+    if isinstance(roles, dict) and roles.get("local"):
+        paths.append(Path(str(roles["local"])))
+    return paths
+
+
+def retired_install_is_registered(group: dict[str, Any], path: Path) -> bool:
+    return any(
+        paths_refer_to_same_location(path, registered)
+        for registered in registered_local_install_paths(group)
+    )
+
+
+def record_retired_install(
+    group: dict[str, Any], location_id: str, agent_id: str, path: Path, retired_at: str,
+) -> None:
+    """Record a path the group no longer manages so it can be reported and pruned."""
+    records = [
+        record for record in retired_install_records(group)
+        if not paths_refer_to_same_location(Path(record["path"]), path)
+    ]
+    records.append({
+        "location_id": location_id,
+        "agent_id": agent_id,
+        "path": normalized_absolute(path),
+        "retired_at": retired_at,
+        "reason": "location-path-replaced",
+    })
+    group["retired_installs"] = records
+
+
+def drop_reregistered_retired_installs(group: dict[str, Any]) -> None:
+    """Forget retired records whose path is registered again."""
+    kept = [
+        record for record in retired_install_records(group)
+        if not retired_install_is_registered(group, Path(record["path"]))
+    ]
+    if kept:
+        group["retired_installs"] = kept
+    else:
+        group.pop("retired_installs", None)
+
+
+def retired_install_state(group: dict[str, Any]) -> dict[str, Any]:
+    """Describe retired installs and the ones that still exist on disk."""
+    retired: list[dict[str, Any]] = []
+    orphaned: list[dict[str, Any]] = []
+    for record in retired_install_records(group):
+        path = Path(record["path"])
+        entry = dict(record)
+        entry["registered"] = retired_install_is_registered(group, path)
+        entry["exists"] = bool(path.exists() or path.is_symlink())
+        retired.append(entry)
+        if entry["exists"] and not entry["registered"]:
+            orphaned.append(entry)
+    return {
+        "retired_installs": retired,
+        "retired_paths": [entry["path"] for entry in retired],
+        "orphaned_installs": orphaned,
+    }
+
+
+def create_retired_install_snapshot(
+    state_dir: Path, group_key: str, agent_id: str, source: Path, retired_at: str | None,
+) -> str:
+    """Snapshot a retired install before it is deleted."""
+    validate_install_directory(source)
+    if path_is_within(state_dir, source) or path_is_within(source, state_dir):
+        raise SystemExit("snapshot state and Agent install must not overlap")
+    if not SYNC_ID.fullmatch(group_key) or not SYNC_ID.fullmatch(agent_id):
+        raise SystemExit("invalid Agent snapshot group or Agent ID")
+    base = utc_snapshot_id()
+    snapshot_id = f"{base}-retired"
+    snapshot_dir = state_dir / "snapshots" / group_key / snapshot_id
+    sequence = 2
+    while snapshot_dir.exists():
+        snapshot_id = f"{base}-retired-{sequence}"
+        snapshot_dir = state_dir / "snapshots" / group_key / snapshot_id
+        sequence += 1
+    snapshot_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        copy_skill_tree(source, snapshot_dir / f"local-{agent_id}", group_key)
+        manifest = {
+            "group": group_key,
+            "created_at": now_iso(),
+            "operation": "prune-retired-install",
+            "agent_id": agent_id,
+            "original_path": normalized_absolute(source),
+            "original_digest": relationship_digest_tree(source, sync_id=group_key),
+            "original_modes": execution_modes(source, sync_id=group_key),
+            "retired_at": retired_at,
+        }
+        (snapshot_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        if relationship_digest_tree(snapshot_dir / f"local-{agent_id}", sync_id=group_key) != manifest["original_digest"]:
+            raise SystemExit("retired install snapshot failed digest verification")
+        if execution_modes(snapshot_dir / f"local-{agent_id}", sync_id=group_key) != manifest["original_modes"]:
+            raise SystemExit("retired install snapshot failed executable permission verification")
+        return snapshot_id
+    except BaseException:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+        raise
+
+
+def prune_retired_installs(
+    state_dir: Path, group_key: str, group: dict[str, Any],
+    project_root: Path | None = None,
+) -> dict[str, Any]:
+    """Delete orphaned retired installs after a snapshot; nothing else is removed."""
+    pruned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    # Classify every record before the first mutation, so a rejected record can
+    # never leave an earlier one deleted without a report.
+    for record in retired_install_records(group):
+        path = Path(record["path"])
+        if retired_install_is_registered(group, path):
+            skipped.append({**record, "skip_reason": "registered-again"})
+            continue
+        if not (path.exists() or path.is_symlink()):
+            skipped.append({**record, "skip_reason": "absent"})
+            continue
+        if path.is_symlink() or not path.is_dir():
+            raise SystemExit(f"refusing to prune a non-directory or symbolic-link retired install: {path}")
+        if project_root is not None and (
+            path_is_within(path, project_root) or path_is_within(project_root, path)
+        ):
+            raise SystemExit(f"refusing to prune a retired install that overlaps the portable project: {path}")
+        if not (path / "SKILL.md").is_file():
+            raise SystemExit(f"refusing to prune a retired path without SKILL.md: {path}")
+        if read_skill_metadata(path).get("sync_id") != group_key:
+            raise SystemExit(f"refusing to prune a retired path for another Skill identity: {path}")
+        candidates.append(record)
+    for record in candidates:
+        path = Path(record["path"])
+        snapshot_id = create_retired_install_snapshot(
+            state_dir, group_key, str(record["agent_id"]), path, record.get("retired_at"),
+        )
+        shutil.rmtree(path)
+        pruned.append({**record, "snapshot": snapshot_id})
+    group.pop("retired_installs", None)
+    return {
+        "pruned_installs": pruned,
+        "skipped_retired_installs": skipped,
+        "pruned_paths": [entry["path"] for entry in pruned],
+    }
+
+
 def command_link_location(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).expanduser().resolve()
+    registry_path = state_dir / "registry.json"
+    registry_before = registry_path.read_bytes() if registry_path.exists() else None
     registry = load_registry(state_dir)
     key, group = get_group(registry, args.group)
     sync_id = group_id(key, group)
@@ -1432,7 +1809,7 @@ def command_link_location(args: argparse.Namespace) -> int:
     elif args.kind == "local":
         adapters, roots = adapter_roots_for_project(args)
         validate_agent_target(args.agent_id, path, adapters, roots)
-        if args.derived_from and args.derived_from != f"build:{args.agent_id}":
+        if args.derived_from and not compatible_derived_from(args.agent_id, args.derived_from):
             raise SystemExit("derived_from must reference the same Agent build")
         location["agent_id"] = args.agent_id
         location["derived_from"] = args.derived_from or f"build:{args.agent_id}"
@@ -1440,21 +1817,257 @@ def command_link_location(args: argparse.Namespace) -> int:
         location["source_id"] = args.source_id
 
     locations = group.setdefault("locations", {})
+    if not isinstance(locations, dict):
+        raise SystemExit("malformed locations registry; refusing mutation")
+    malformed_location_ids = sorted(
+        str(location_id)
+        for location_id, recorded in locations.items()
+        if not isinstance(recorded, dict)
+    )
+    if malformed_location_ids:
+        raise SystemExit(
+            "malformed location record(s); refusing mutation: "
+            + ", ".join(malformed_location_ids)
+        )
     existing = locations.get(args.location_id)
-    if existing and existing != location:
-        raise SystemExit(f"location ID already exists with different data: {args.location_id}")
+    if (isinstance(existing, dict) and existing.get("kind") == "local"
+            and existing.get("agent_id") == args.agent_id
+            and existing.get("path") == location.get("path") and "provenance" in existing):
+        location["provenance"] = existing["provenance"]
+    replace = bool(getattr(args, "replace", False))
+    same_path_ids = same_path_location_ids(locations, path, args.location_id)
+    if args.kind == "local" and not args.derived_from:
+        location["derived_from"] = preserved_derived_from(existing, args.agent_id)
+    if existing and existing != location and not replace:
+        raise SystemExit(
+            f"location ID already exists with different data: {args.location_id}; "
+            "rerun with --replace to update the registered Agent identity"
+        )
+    if same_path_ids and not replace:
+        raise SystemExit(
+            f"path is already registered as {same_path_ids[0]!r}; "
+            "retire that location before registering another Agent, or rerun with "
+            "--replace to migrate the same Agent to this path"
+        )
+
+    sources: list[tuple[str, dict[str, Any]]] = []
+    if existing:
+        sources.append((args.location_id, existing))
+    for location_id in same_path_ids:
+        recorded = locations.get(location_id)
+        if isinstance(recorded, dict):
+            sources.append((location_id, recorded))
+
+    rewritten_snapshot_ids: list[str] = []
+    snapshot_changes: list[tuple[Path, bytes, Path, Path, bool]] = []
+    retired: list[str] = []
+    if replace:
+        for _, recorded in sources:
+            if recorded.get("kind") != args.kind:
+                raise SystemExit("--replace cannot change location kind")
+            recorded_path = Path(str(recorded["path"])) if recorded.get("path") else None
+            same_path = bool(recorded_path and paths_refer_to_same_location(path, recorded_path))
+            if args.kind == "local":
+                if recorded.get("agent_id") != args.agent_id:
+                    old_agent = recorded.get("agent_id")
+                    old_root = any(
+                        root.get("agent_id") == old_agent
+                        and path_is_within(path, Path(str(root["path"])))
+                        for root in roots
+                        if root.get("path")
+                    )
+                    if not same_path or old_root:
+                        raise SystemExit(
+                            "--replace cannot change agent_id on a shared or moved path; "
+                            "register the other Agent at its own path"
+                        )
+            else:
+                if not same_path:
+                    raise SystemExit("--replace cannot change the registered path")
+                if args.kind == "project" and recorded.get("project_id") != args.project_id:
+                    raise SystemExit("--replace cannot change project_id")
+                if args.kind == "external" and recorded.get("source_id") != args.source_id:
+                    raise SystemExit("--replace cannot change source_id")
+            if (same_path and args.kind == "local" and recorded.get("agent_id") == args.agent_id
+                    and "provenance" in recorded):
+                location["provenance"] = recorded["provenance"]
+        if args.kind == "local" and not args.derived_from:
+            for _, recorded in sources:
+                if (
+                    recorded.get("agent_id") == args.agent_id
+                    and compatible_derived_from(args.agent_id, recorded.get("derived_from"))
+                ):
+                    location["derived_from"] = str(recorded["derived_from"])
+                    break
+        try:
+            for location_id, recorded in sources:
+                if recorded.get("kind") == "local" and recorded.get("agent_id") and recorded.get("path"):
+                    rewritten_snapshot_ids.extend(rewrite_agent_install_snapshots(
+                        state_dir, key,
+                        old_agent=str(recorded["agent_id"]),
+                        new_agent=str(args.agent_id),
+                        old_path=Path(str(recorded["path"])),
+                        new_path=path,
+                        changes=snapshot_changes,
+                    ))
+                if location_id != args.location_id:
+                    retired.append(location_id)
+                elif recorded_path and not same_path:
+                    # The same location ID now manages another path. Record the
+                    # abandoned install so status can report it instead of
+                    # silently leaving a second discoverable copy behind.
+                    record_retired_install(
+                        group, location_id,
+                        str(recorded.get("agent_id") or args.agent_id),
+                        recorded_path, now_iso(),
+                    )
+        except BaseException as error:
+            if snapshot_changes:
+                try:
+                    restore_agent_install_snapshot_rewrites(snapshot_changes)
+                except OSError as restore_error:
+                    raise SystemExit(
+                        f"{error}; mutation rollback failed: {restore_error}"
+                    ) from error
+            raise
+        roles = group.get("roles")
+        if args.kind == "local" and isinstance(roles, dict) and roles.get("local"):
+            legacy_local = Path(str(roles["local"]))
+            moved_from_legacy = any(
+                recorded.get("path")
+                and paths_refer_to_same_location(legacy_local, Path(str(recorded["path"])))
+                and not paths_refer_to_same_location(legacy_local, path)
+                for _, recorded in sources
+                if recorded.get("kind") == "local" and recorded.get("agent_id") == args.agent_id
+            )
+            # roles.local is one shared pointer. Moving it drops any other Agent
+            # that still resolves the old path, and role rollback follows the pointer.
+            if (
+                moved_from_legacy
+                and not other_agent_resolves_path(group, legacy_local, roots, args.agent_id)
+                and not other_agent_root_contains_path(path, roots, args.agent_id)
+            ):
+                roles["local"] = normalized_absolute(path)
+
     locations[args.location_id] = location
+    for location_id in retired:
+        locations.pop(location_id, None)
+    drop_reregistered_retired_installs(group)
     registry["schema_version"] = max(2, int(registry.get("schema_version", 1)))
     operation_at = now_iso()
     group["updated_at"] = operation_at
-    save_registry(state_dir, registry)
+    try:
+        save_registry(state_dir, registry)
+    except BaseException as error:
+        rollback_failures: list[str] = []
+        if snapshot_changes:
+            try:
+                restore_agent_install_snapshot_rewrites(snapshot_changes)
+            except OSError as restore_error:
+                rollback_failures.append(str(restore_error))
+        try:
+            if registry_before is None:
+                if registry_path.exists():
+                    registry_path.unlink()
+            else:
+                registry_path.write_bytes(registry_before)
+        except OSError as restore_error:
+            rollback_failures.append(f"restore {registry_path}: {restore_error}")
+        if rollback_failures:
+            raise SystemExit(
+                f"{error}; mutation rollback failed: {'; '.join(rollback_failures)}"
+            ) from error
+        raise
     return finish_mutation(args, registry, {
         "group": key,
         "sync_id": sync_id,
         "location_id": args.location_id,
         "location": location,
+        "retired_location_ids": retired,
+        "rewritten_snapshot_ids": sorted(set(rewritten_snapshot_ids)),
+        "replaced": bool((existing and existing != location) or retired),
+        "updated_at": operation_at,
+    }, group=group, key=key)
+
+
+def command_unlink_location(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser().resolve()
+    registry = load_registry(state_dir)
+    key, group = get_group(registry, args.group)
+    locations = group.get("locations", {})
+    if not isinstance(locations, dict):
+        raise SystemExit("malformed locations registry; refusing mutation")
+    if args.location_id not in locations:
+        raise SystemExit(f"location ID not found: {args.location_id}")
+    removed = locations.pop(args.location_id)
+    operation_at = now_iso()
+    group["updated_at"] = operation_at
+    registry["schema_version"] = max(2, int(registry.get("schema_version", 1)))
+    save_registry(state_dir, registry)
+    return finish_mutation(args, registry, {
+        "group": key,
+        "sync_id": group_id(key, group),
+        "location_id": args.location_id,
+        "removed_location": removed,
         "updated_at": operation_at,
     })
+
+
+def explicit_agent_install_paths(
+    group: dict[str, Any],
+    agent_id: str,
+) -> list[Path]:
+    paths: list[Path] = []
+    for location in group.get("locations", {}).values():
+        if (
+            isinstance(location, dict)
+            and location.get("kind") == "local"
+            and location.get("agent_id") == agent_id
+            and location.get("path")
+        ):
+            paths.append(Path(str(location["path"])).expanduser().absolute())
+    return paths
+
+
+def agent_resolves_path_without_legacy_role(
+    group: dict[str, Any],
+    agent_id: str,
+    path: Path,
+    roots: list[dict[str, Any]],
+) -> bool:
+    explicit = explicit_agent_install_paths(group, agent_id)
+    if explicit:
+        return any(paths_refer_to_same_location(path, candidate) for candidate in explicit)
+    return any(
+        root.get("agent_id") == agent_id
+        and root.get("path")
+        and path_is_within(path, Path(str(root["path"])))
+        for root in roots
+    )
+
+
+def agent_root_contains_path(
+    agent_id: str,
+    path: Path,
+    roots: list[dict[str, Any]],
+) -> bool:
+    return any(
+        root.get("agent_id") == agent_id
+        and root.get("path")
+        and path_is_within(path, Path(str(root["path"])))
+        for root in roots
+    )
+
+
+def agent_uses_legacy_role(
+    group: dict[str, Any],
+    agent_id: str,
+    path: Path,
+    roots: list[dict[str, Any]],
+) -> bool:
+    return not explicit_agent_install_paths(group, agent_id) and agent_root_contains_path(
+        agent_id, path, roots
+    )
 
 
 def adapter_roots_for_project(args: argparse.Namespace) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1504,26 +2117,84 @@ def refuse_portable_sync_to_agent_install(
             )
 
 
+def agent_install_candidates(
+    group: dict[str, Any],
+    agent_id: str,
+    roots: list[dict[str, Any]],
+) -> list[tuple[str, Path]]:
+    matches = [
+        (str(location_id), Path(str(location["path"])).expanduser().absolute())
+        for location_id, location in group.get("locations", {}).items()
+        if isinstance(location, dict)
+        and location.get("kind") == "local"
+        and location.get("agent_id") == agent_id
+        and location.get("path")
+    ]
+    legacy_local = group.get("roles", {}).get("local")
+    if legacy_local:
+        path = Path(str(legacy_local)).expanduser().absolute()
+        belongs = agent_root_contains_path(agent_id, path, roots)
+        same_as_explicit = any(
+            paths_refer_to_same_location(path, candidate) for _, candidate in matches
+        )
+        current_has_explicit = bool(matches)
+        shared_by_other_agent = False
+        for other_agent in {
+            str(root.get("agent_id"))
+            for root in roots
+            if root.get("agent_id") and root.get("agent_id") != agent_id
+        }:
+            other_explicit = explicit_agent_install_paths(group, other_agent)
+            if agent_uses_legacy_role(group, other_agent, path, roots):
+                shared_by_other_agent = True
+                break
+            if current_has_explicit and any(
+                paths_refer_to_same_location(path, candidate)
+                for candidate in other_explicit
+            ):
+                shared_by_other_agent = True
+                break
+        if belongs and not same_as_explicit and not shared_by_other_agent:
+            matches.append((f"local:{agent_id}", path))
+    return matches
+
+
+def other_agent_resolves_path(
+    group: dict[str, Any],
+    path: Path,
+    roots: list[dict[str, Any]],
+    agent_id: str,
+) -> bool:
+    others = sorted({
+        root["agent_id"]
+        for root in roots
+        if root.get("agent_id") and root["agent_id"] != agent_id
+    })
+    for other in others:
+        if agent_resolves_path_without_legacy_role(group, other, path, roots):
+            return True
+    return False
+
+
+def other_agent_root_contains_path(
+    path: Path,
+    roots: list[dict[str, Any]],
+    agent_id: str,
+) -> bool:
+    return any(
+        root.get("agent_id") != agent_id
+        and root.get("path")
+        and path_is_within(path, Path(str(root["path"])))
+        for root in roots
+    )
+
+
 def registered_agent_install(
     group: dict[str, Any],
     agent_id: str,
     roots: list[dict[str, Any]],
 ) -> tuple[str, Path]:
-    matches: list[tuple[str, Path]] = []
-    for location_id, location in group.get("locations", {}).items():
-        if not isinstance(location, dict) or location.get("kind") != "local":
-            continue
-        if location.get("agent_id") == agent_id and location.get("path"):
-            matches.append((location_id, Path(str(location["path"])).expanduser().absolute()))
-    legacy_local = group.get("roles", {}).get("local")
-    if legacy_local:
-        path = Path(str(legacy_local)).expanduser().absolute()
-        belongs = any(
-            root["agent_id"] == agent_id and path_is_within(path, Path(root["path"]))
-            for root in roots
-        )
-        if belongs and not any(paths_refer_to_same_location(path, match[1]) for match in matches):
-            matches.append((f"local:{agent_id}", path))
+    matches = agent_install_candidates(group, agent_id, roots)
     if not matches:
         raise SystemExit(f"no registered local install for Agent {agent_id!r}")
     if len(matches) > 1 and not all(paths_refer_to_same_location(matches[0][1], match[1]) for match in matches[1:]):
@@ -1553,23 +2224,27 @@ def create_agent_install_snapshot(
         sequence += 1
     snapshot_dir.mkdir(parents=True, exist_ok=False)
     try:
-        copy_skill_tree(local_path, snapshot_dir / f"local-{agent_id}")
+        copy_skill_tree(local_path, snapshot_dir / f"local-{agent_id}", group_key)
         manifest = {
             "group": group_key,
             "created_at": now_iso(),
             "operation": "repair-agent-install",
             "agent_id": agent_id,
             "original_path": normalized_absolute(local_path),
-            "original_digest": relationship_digest_tree(local_path),
+            "original_digest": relationship_digest_tree(local_path, sync_id=group_key),
+            "original_modes": execution_modes(local_path, sync_id=group_key),
             "derived_from": build["build_id"],
             "build_digest": build["output_digest"],
+            "original_provenance": build.get("original_provenance"),
         }
         (snapshot_dir / "manifest.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        if relationship_digest_tree(snapshot_dir / f"local-{agent_id}") != manifest["original_digest"]:
+        if relationship_digest_tree(snapshot_dir / f"local-{agent_id}", sync_id=group_key) != manifest["original_digest"]:
             raise SystemExit("Agent install snapshot failed digest verification")
+        if execution_modes(snapshot_dir / f"local-{agent_id}", sync_id=group_key) != manifest["original_modes"]:
+            raise SystemExit("Agent install snapshot failed executable permission verification")
         return snapshot_id
     except BaseException:
         shutil.rmtree(snapshot_dir, ignore_errors=True)
@@ -1601,12 +2276,90 @@ def validate_agent_target(agent_id: str, target: Path, adapters: list[dict[str, 
         raise SystemExit(f"registered install is outside the {agent_id} adapter roots: {target}")
 
 
-def atomic_install_build(build_path: Path, target: Path, sync_id: str | None, expected_digest: str) -> None:
+def shared_machine_policy_path() -> Path:
+    """One machine policy for every Agent platform."""
+    configured = os.environ.get("XDG_STATE_HOME")
+    root = Path(configured).expanduser() if configured else Path.home() / ".local/state"
+    if not root.is_absolute():
+        raise SystemExit("XDG_STATE_HOME must be an absolute path")
+    return root / "skill/pr-review-loop.yml"
+
+
+def legacy_machine_policy_candidates(adapters: list[dict[str, Any]]) -> list[Path]:
+    """Skill-adjacent policies installed before the shared machine file existed."""
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for adapter in adapters:
+        for root in adapter.get("local_skill_roots", []):
+            configured = root.get("path")
+            if not configured or root.get("status") not in (None, "resolved"):
+                continue
+            candidate = Path(configured) / "pr-review-loop/pr-review-loop.yml"
+            identity = normalized_absolute(candidate)
+            if identity not in seen:
+                seen.add(identity)
+                candidates.append(candidate)
+    return candidates
+
+
+def upgrade_shared_machine_policy(adapters: list[dict[str, Any]]) -> dict[str, Any]:
+    """Copy identical legacy machine policies once; never merge or overwrite."""
+    destination = shared_machine_policy_path()
+    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+        raise SystemExit(f"shared machine policy must be a regular file: {destination}")
+    legacy = legacy_machine_policy_candidates(adapters)
+    present = [path for path in legacy if path.exists() or path.is_symlink()]
+    for path in present:
+        if path.is_symlink() or not path.is_file():
+            raise SystemExit(f"legacy machine policy must be a regular file: {path}")
+    if destination.is_file():
+        return {"status": "shared-present", "path": normalized_absolute(destination), "legacy": [normalized_absolute(path) for path in present]}
+    if not present:
+        return {"status": "absent", "path": normalized_absolute(destination), "legacy": []}
+    payloads = {path.read_bytes() for path in present}
+    if len(payloads) != 1:
+        raise SystemExit(
+            "legacy machine policies differ; shared policy was not created: "
+            + ", ".join(normalized_absolute(path) for path in present)
+        )
+    source = present[0]
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".review-policy-upgrade-", dir=destination.parent))
+    temporary = staging / "policy"
+    try:
+        shutil.copy2(source, temporary)
+        if temporary.read_bytes() != next(iter(payloads)):
+            raise SystemExit("legacy machine policy changed during migration; shared policy was not created")
+        try:
+            # A hard link publishes the complete regular file atomically, but
+            # refuses to overwrite a destination created since preflight.
+            os.link(temporary, destination)
+        except FileExistsError:
+            if destination.is_symlink() or not destination.is_file():
+                raise SystemExit(f"shared machine policy must be a regular file: {destination}")
+            return {"status": "shared-present", "path": normalized_absolute(destination),
+                    "legacy": [normalized_absolute(path) for path in present]}
+    finally:
+        shutil.rmtree(staging)
+    return {
+        "status": "upgraded",
+        "path": normalized_absolute(destination),
+        "source": normalized_absolute(source),
+        "legacy": [normalized_absolute(path) for path in present],
+    }
+
+
+def atomic_install_build(build_path: Path, target: Path, sync_id: str | None, expected_digest: str,
+                         *, allow_missing_sync_id: bool = False) -> None:
     validate_install_directory(target)
     validate_install_directory(build_path)
     require_skill_dir(str(build_path), "Agent install source")
     if path_is_within(target, build_path) or path_is_within(build_path, target) or paths_refer_to_same_location(target, build_path):
         raise SystemExit("Agent install source and target must be separate, non-nested directories")
+    local_policy = target / "pr-review-loop.yml" if sync_id == "pr-review-loop" else None
+    if local_policy is not None and (local_policy.exists() or local_policy.is_symlink()):
+        if local_policy.is_symlink() or not local_policy.is_file():
+            raise SystemExit(f"local review policy must be a regular file: {local_policy}")
     target.parent.mkdir(parents=True, exist_ok=True)
     staging_root = Path(tempfile.mkdtemp(prefix=f".{target.name}-install-", dir=target.parent))
     staged = staging_root / "new"
@@ -1615,14 +2368,22 @@ def atomic_install_build(build_path: Path, target: Path, sync_id: str | None, ex
     preserve_staging = False
     try:
         shutil.copytree(build_path, staged)
+        if local_policy is not None:
+            staged_policy = staged / local_policy.name
+            if staged_policy.exists() or staged_policy.is_symlink():
+                if staged_policy.is_dir() and not staged_policy.is_symlink():
+                    raise SystemExit(f"build review policy path must not be a directory: {staged_policy}")
+                staged_policy.unlink()
         metadata = read_skill_metadata(staged)
-        if metadata.get("sync_id") != sync_id:
+        if metadata.get("sync_id") != sync_id and not (allow_missing_sync_id and metadata.get("sync_id") is None):
             raise SystemExit("staged Agent install does not contain the expected metadata.sync_id")
-        if relationship_digest_tree(staged) != expected_digest:
+        if relationship_digest_tree(staged, sync_id=sync_id) != expected_digest:
             raise SystemExit("staged Agent install failed build digest verification")
-        expected_modes = execution_modes(build_path)
-        if execution_modes(staged) != expected_modes:
+        expected_modes = execution_modes(build_path, sync_id=sync_id)
+        if execution_modes(staged, sync_id=sync_id) != expected_modes:
             raise SystemExit("staged Agent install failed executable permission verification")
+        if local_policy is not None and local_policy.is_file():
+            shutil.copy2(local_policy, staged / local_policy.name)
         had_target = target.exists()
         if had_target:
             os.replace(target, previous)
@@ -1630,9 +2391,9 @@ def atomic_install_build(build_path: Path, target: Path, sync_id: str | None, ex
         try:
             os.replace(staged, target)
             installed = True
-            if relationship_digest_tree(target) != expected_digest:
+            if relationship_digest_tree(target, sync_id=sync_id) != expected_digest:
                 raise SystemExit("installed Agent Skill failed post-install digest verification")
-            if execution_modes(target) != expected_modes:
+            if execution_modes(target, sync_id=sync_id) != expected_modes:
                 raise SystemExit("installed Agent Skill failed executable permission verification")
         except BaseException as install_error:
             try:
@@ -1650,6 +2411,13 @@ def atomic_install_build(build_path: Path, target: Path, sync_id: str | None, ex
     finally:
         if not preserve_staging:
             shutil.rmtree(staging_root)
+
+
+def command_upgrade_machine_policy(args: argparse.Namespace) -> int:
+    adapters, _roots = adapter_roots_for_project(args)
+    result = upgrade_shared_machine_policy(adapters)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
 
 
 def command_repair_agent_install(args: argparse.Namespace) -> int:
@@ -1676,18 +2444,45 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
             + (f": {details}" if details else "")
         )
     build_path = Path(build["path"])
+    # Validate freshness and test-install intent before even an already-current
+    # branch can persist registry metadata, or a snapshot can be created.
+    project = relationship_project_root(args)
+    manifest = json.loads(Path(build["manifest_path"]).read_text(encoding="utf-8"))
+    record = next(item for item in manifest["skills"] if item["sync_id"] == sync_id)
+    source_path = project / "skills" / record["name"]
+    require_skill_dir(str(source_path), "repo")
+    if read_skill_metadata(source_path).get("sync_id") != sync_id:
+        raise SystemExit("portable source identity does not match the repair group")
+    try:
+        actual_inputs = input_digest(source_path, project / "platforms" / args.agent, sync_id)
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error)) from error
+    if (build["portable_digest"] != relationship_digest_tree(source_path, portable=True, sync_id=sync_id)
+            or record.get("input_digest") != actual_inputs or "output_modes" not in record):
+        raise SystemExit("stale or legacy Agent build: rebuild from the selected current source before installation")
+    source = git_source(project)
+    build_source = manifest.get("source")
+    if (source["channel"] != "mainline" or not isinstance(build_source, dict)
+            or build_source.get("channel") != "mainline") and not getattr(args, "allow_development", False):
+        raise SystemExit("development or unknown build provenance: use --allow-development for an explicit test install")
+    provenance = {"verified_source": source, "build_source": build_source,
+                  "input_digest": actual_inputs, "portable_digest": build["portable_digest"],
+                  "output_digest": build["output_digest"],
+                  "test_install": source["channel"] != "mainline" or not isinstance(build_source, dict)
+                  or build_source.get("channel") != "mainline"}
     if target.exists():
         require_skill_dir(str(target), f"local:{args.agent}")
         validate_install_identity(target, sync_id)
-        local_digest = relationship_digest_tree(target)
+        local_digest = relationship_digest_tree(target, sync_id=sync_id)
         local_metadata = read_skill_metadata(target)
         if (local_digest == build["output_digest"] and local_metadata.get("sync_id") == sync_id
-                and execution_modes(target) == execution_modes(build_path)):
+                and execution_modes(target, sync_id=sync_id) == execution_modes(build_path, sync_id=sync_id)):
             location = {
                 "kind": "local",
                 "agent_id": args.agent,
                 "derived_from": build["build_id"],
                 "path": normalized_absolute(target),
+                "provenance": provenance,
             }
             group.setdefault("locations", {})[location_id] = location
             registry["schema_version"] = max(2, int(registry.get("schema_version", 1)))
@@ -1699,7 +2494,8 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
                 "target_path": normalized_absolute(target),
                 "snapshot": None,
                 "status": "already-current",
-            })
+                "provenance": provenance,
+            }, group=group, key=key)
         if not args.discard_local_changes:
             raise SystemExit(
                 "local Agent install differs from its trusted build; the existing copy was preserved. "
@@ -1708,7 +2504,8 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
 
     snapshot_id = None
     if target.exists():
-        snapshot_id = create_agent_install_snapshot(state_dir, key, args.agent, target, build)
+        snapshot_id = create_agent_install_snapshot(state_dir, key, args.agent, target,
+            {**build, "original_provenance": group.get("locations", {}).get(location_id, {}).get("provenance")})
     try:
         atomic_install_build(build_path, target, sync_id, build["output_digest"])
     except (OSError, SystemExit, RelationshipError) as error:
@@ -1719,6 +2516,7 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
         "agent_id": args.agent,
         "derived_from": build["build_id"],
         "path": normalized_absolute(target),
+        "provenance": provenance,
     }
     group.setdefault("locations", {})[location_id] = location
     if snapshot_id:
@@ -1741,8 +2539,9 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
         "target_path": normalized_absolute(target),
         "snapshot": snapshot_id,
         "status": "reinstalled",
+        "provenance": provenance,
         "updated_at": operation_at,
-    })
+    }, group=group, key=key)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1769,6 +2568,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Legacy repository-local state directory. Default: .skill-sync",
     )
     migrate_state.set_defaults(func=command_migrate_state)
+
+    upgrade_policy = subparsers.add_parser(
+        "upgrade-machine-policy",
+        help="Copy identical legacy pr-review-loop machine policies to the shared state file.",
+    )
+    upgrade_policy.set_defaults(func=command_upgrade_machine_policy)
 
     relationships = subparsers.add_parser(
         "relationships",
@@ -1809,7 +2614,25 @@ def build_parser() -> argparse.ArgumentParser:
     link_location.add_argument("--derived-from")
     link_location.add_argument("--source-id")
     link_location.add_argument("--adapter-root")
+    link_location.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace an existing location ID or same-path registration after validation. Same-path Agent identity migration is allowed only from a non-shared old root. Skill files are not modified.",
+    )
+    link_location.add_argument(
+        "--prune-retired",
+        action="store_true",
+        help="After snapshotting, delete retired install paths this group no longer manages. Only a directory whose SKILL.md carries this group's metadata.sync_id is removed.",
+    )
     link_location.set_defaults(func=command_link_location)
+
+    unlink_location = subparsers.add_parser(
+        "unlink-location",
+        help="Remove a named project, local Agent, or external location from the registry without touching its files.",
+    )
+    unlink_location.add_argument("group", help="Existing sync ID, Skill name, or alias.")
+    unlink_location.add_argument("--location-id", required=True)
+    unlink_location.set_defaults(func=command_unlink_location)
 
     repair_install = subparsers.add_parser(
         "repair-agent-install",
@@ -1817,10 +2640,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     repair_install.add_argument("group", help="Existing sync ID, Skill name, or alias.")
     repair_install.add_argument("--agent", required=True, help="Supported Agent Builder ID.")
+    repair_install.add_argument("--allow-development", action="store_true",
+                                help="Explicitly install a development or unknown-origin build for testing; still requires fresh inputs.")
     repair_install.add_argument(
         "--discard-local-changes",
         action="store_true",
         help="After snapshotting, replace a local install that differs from the trusted build.",
+    )
+    repair_install.add_argument(
+        "--prune-retired",
+        action="store_true",
+        help="After snapshotting, delete retired install paths this group no longer manages. Only a directory whose SKILL.md carries this group's metadata.sync_id is removed.",
     )
     repair_install.set_defaults(func=command_repair_agent_install)
 

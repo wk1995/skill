@@ -2,7 +2,7 @@
 
 语言：[English](README.md) | **中文**
 
-`sync-skills` 用于管理同一个 Agent Skill 在本仓库、其他项目、本机 Agent 安装目录、生成的 Agent 构建产物和明确指定的外部位置中的等价副本。它会记录稳定身份、来源、版本、摘要、快照与审计时间；比较或同步副本；盘点 Builder 关系；并从可信构建修复已登记的 Agent 安装。
+`sync-skills` 用于管理同一个 Agent Skill 在本仓库、其他项目、本机 Agent 安装目录、生成的 Agent 构建产物和明确指定的外部位置中的等价副本。它会记录稳定身份、来源、版本、摘要、快照与审计时间；比较或同步副本；以离线 HTML、Markdown 和 JSON 报告 Builder 关系；并通过来源记录、构建新鲜度检查和显式开发安装意图，从当前构建修复已登记的 Agent 安装。
 
 ## 如何使用
 
@@ -50,6 +50,26 @@ python3 skills/sync-skills/scripts/skill_sync.py link-location my-skill-id \
 
 `link` 和 `link-location` 只登记关系，不会让存在差异的副本自动变成一致。选择同步来源前，使用 `status` 检查通过 `link` 或 `convert` 登记的角色。通过 `link-location` 登记的命名位置请用 `relationships` 检查：普通 `status`、`versions`、`sync`、角色快照、当前角色 `diff` 和角色回滚都不包含这些位置。Agent 修复快照使用独立的本机安装回滚路径，见下文。
 
+1.1.0 登记在 `~/.agents/skills/<skill>` 的中国版 WorkBuddy 安装仍然是合法的 `workbuddy` 位置，不要把它重标成 `codex`。Skill 已经出现在 `~/.workbuddy/skills/<skill>` 之后，可以用 `--replace` 把登记路径迁到产品根，同时保持 `agent_id` 为 `workbuddy`。如果旧版把同一路径错误登记成另一个 Agent，且旧路径不属于共享根，也可以在校验新 Agent 根后迁移身份；共享根上的重标仍会被拒绝。另一个 Agent 保持自己的登记；同一路径不能再为另一个 Agent 增加第二个 location ID。匹配的 legacy `roles.local` 只有在没有其他 Agent 解析旧路径或新路径时才跟着迁移，因此共享的 `~/.agents/skills` 角色会留在原地。只有显式位置与 legacy 角色指向同一物理路径，或 legacy 角色由其他 Agent 共享时，显式位置才会抑制它；不同路径的候选会继续按歧义拒绝。它不复制 Skill 文件，也不改 `kind`/`project_id`/`source_id`。同组同路径再登记第二个 location ID 现在会被拒绝，除非显式使用 `--replace`（它会退役先前的 ID）。匹配的 Agent 安装快照会一并改写，因此之后仍可 rollback：
+
+```bash
+python3 skills/sync-skills/scripts/skill_sync.py link-location my-skill-id \
+  --location-id local:workbuddy \
+  --kind local \
+  --agent-id workbuddy \
+  --path ~/.workbuddy/skills/my-skill \
+  --replace
+python3 skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-id \
+  --agent workbuddy
+```
+
+当某个命名位置阻塞新的登记时，使用 `unlink-location` 从 registry 移除它。该命令只修改 registry 元数据，不会删除或修改位置中的文件：
+
+```bash
+python3 skills/sync-skills/scripts/skill_sync.py unlink-location my-skill-id \
+  --location-id project:app-a
+```
+
 ### 转换现有副本
 
 使用 `convert` 将经过校验的来源物化到新位置，并同时登记两处位置：
@@ -77,6 +97,8 @@ python3 skills/sync-skills/scripts/skill_sync.py diff my-skill-id \
 ```
 
 - `status` 显示已登记角色、版本、摘要与分歧状态。无分歧结果仅覆盖这些角色；命名位置请使用 `relationships` 检查。
+- `status.registered_agent_installs` 展示已登记 Agent 安装位置及保存的来源证据；`clean` 仍只表示角色副本是否一致。
+- `status.retired_installs` 与 `status.orphaned_installs` 列出本组已不再管理的安装路径；只要有残留副本还在磁盘上，`clean` 就为 false。用 `link-location` 改变目标路径时会记录原路径，而不是悄悄留下第二个可被发现的副本；`--prune-retired` 会先做快照，且仅当该副本 `SKILL.md` 带有本组的 `metadata.sync_id` 时才删除。
 - `versions` 显示曾观察到的版本及其创建/更新时间。
 - `snapshots` 列出变更前创建的恢复点。
 - `diff` 比较快照、当前角色或明确路径，并报告新增、删除、修改的文本及二进制文件。
@@ -89,7 +111,15 @@ python3 skills/sync-skills/scripts/skill_sync.py diff my-skill-id \
 python3 skills/sync-skills/scripts/skill_sync.py sync my-skill-id --source repo
 ```
 
-`sync` 覆盖角色前会为所有现有角色副本创建快照。仅通过 `link-location` 登记的命名位置不会参与同步，也不会包含在这些快照中。如果多份副本都发生过变化且未指定来源，同步会停止并报告冲突。在仓库默认分支上，版本不一致时会选择较高的 `metadata.version`；在其他分支上，只有版本不一致并不足以授权同步。
+`sync` 覆盖角色前会为所有现有角色副本创建快照。仅通过 `link-location` 登记的命名位置不会参与同步，也不会包含在这些快照中。如果多份副本都发生过变化且未指定来源，同步会停止并报告冲突。版本号本身不能证明正式发布状态或内容新旧。在已配置的默认分支上，版本和内容不同必须先核对来源与差异，再显式指定 `--source`；无法确定来源时不会按修改时间自动选择。
+
+项目或已安装 Skill 旁的 `pr-review-loop.yml` 留在原位置，不参与同步复制、快照、摘要或关系报告；同步、Agent 安装修复和回滚会保留目标原有的配置。要把内容一致的旧整机配置迁入所有 Agent 共用的文件，运行：
+
+```bash
+python3 skills/sync-skills/scripts/skill_sync.py upgrade-machine-policy
+```
+
+命令写入 `$XDG_STATE_HOME/skill/pr-review-loop.yml`；未设置时写入 `$HOME/.local/state/skill/pr-review-loop.yml`。共用文件已存在时不改动；旧文件内容不一致时停止且不写入。
 
 从角色快照恢复所有现有已登记角色，或只恢复指定角色：
 
@@ -167,6 +197,12 @@ python3 skills/sync-skills/scripts/skill_sync.py repair-agent-install my-skill-i
 
 默认会保留存在分歧的安装。只有确实希望替换时才添加 `--discard-local-changes`，并且替换前仍会创建快照。修复会检查 Skill 身份、内容和文件执行权限；遇到不同的非空 sync ID 会拒绝操作；可信构建已经安装时可安全重复执行。普通 `sync` 只用于便携副本，绝不能用它把便携源码直接复制进 Agent 安装目录。
 
+修复前应从选定源码重新构建。通用内容、Agent 覆盖文件、适配器输入、构建器代码和执行权限必须与构建指纹匹配，即使安装文件已一致也会检查。缺少指纹的旧 manifest-v2 构建仍可用于盘点，但安装前必须重建。
+
+明确要求从功能分支、脏工作区、分离 HEAD 或未知来源进行测试安装时，增加 `--allow-development`。它与授权替换本机差异的 `--discard-local-changes` 独立。日常安装使用干净的默认分支构建。外部注册表的安装位置 `provenance` 记录构建及安装核验时的提交、分支、URL、脏状态、指纹和 `test_install`；开发来源信息不会写入通用 Skill 文件。开发变更保留在 `[Unreleased]`，发布收尾时再确定一次版本。
+
+缺少输入或权限证据的旧清单会标记为 `rebuild_required`，严格报告将其视为旧构建。关系报告会比较构建时和当前的输入指纹，即使通用文件字节未变也会标记旧构建。产物文件的执行权限记录在 `output_modes`；执行权限被改动的产物会在安装前被拒绝。新 Agent 快照通过 `original_modes` 记录原权限，回滚会在恢复前核验；旧快照保持兼容。
+
 ### 迁移旧版仓库状态
 
 运行期 registry、快照、报告和锁应放在仓库外、按 checkout 隔离的 XDG 状态目录中。下面的命令会复制并校验旧版 `.skill-sync/` 状态，而不会删除来源：
@@ -188,6 +224,7 @@ python3 skills/sync-skills/scripts/skill_sync.py migrate-state
 - 需要稳定身份、来源 URL、版本历史、摘要、快照、审计时间或文件差异；
 - 盘点本机 Skills、支持的 Builders、生成构建、Agent 安装或关联项目；
 - 修复不完整或存在分歧的已登记 Agent 安装；
+- 将已登记本机安装的路径迁到受支持根，或修复非共享旧根上的错误 Agent 身份；
 - 将旧版仓库内 Skill 同步状态迁移到仓库外。
 
 ## 何时不触发
@@ -196,11 +233,12 @@ python3 skills/sync-skills/scripts/skill_sync.py migrate-state
 
 - 只是使用某个 Skill 的业务工作流，并不管理它的副本或安装；
 - 只创建或修改一个 Skill 的行为，不涉及副本管理；
-- 普通应用或仓库工作，与 Skill 同步、转换、盘点、修复或回滚无关。
+- 普通应用或仓库工作，与 Skill 同步、转换、盘点、修复或回滚无关；
+- 在没有明确同路径、非共享旧根迁移时，把已登记安装重标到另一个 Agent。
 
 ## 退出码与恢复
 
-`link`、`link-location`、`convert`、`sync`、`rollback`、`rename` 和 `repair-agent-install` 返回退出码 **2** 时，表示变更已成功，但报告刷新失败（`report_status: stale`）。此时只运行返回的 `report_retry_command`，不要重复执行变更。退出码 0 表示请求的操作和报告刷新都已完成。
+`link`、`link-location`、`unlink-location`、`convert`、`sync`、`rollback`、`rename` 和 `repair-agent-install` 返回退出码 **2** 时，表示变更已成功，但报告刷新失败（`report_status: stale`）。此时只运行返回的 `report_retry_command`，不要重复执行变更。退出码 0 表示请求的操作和报告刷新都已完成。
 
 对于只读的 `relationships --strict`，退出码 **2** 表示新生成的报告中存在问题或未关联副本。不加 `--strict` 时，问题仍会保留在报告中，但不改变命令退出状态。
 

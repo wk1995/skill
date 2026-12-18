@@ -1,6 +1,6 @@
 # Agent Build Architecture
 
-This document defines how portable Skill sources are adapted for Codex, WorkBuddy, and future Agent runtimes without spreading platform rules across every Skill.
+This document defines how portable Skill sources are adapted for Codex, WorkBuddy, WorkBuddy AI, DeepSeek Harness, OpenCode, and future Agent runtimes without spreading platform rules across every Skill.
 
 ## Responsibility Boundaries
 
@@ -35,7 +35,7 @@ Every adapter is discovered by scanning `platforms/*/adapter.json`; there is no 
 - `version`: adapter implementation/configuration version.
 - `artifact_version`: version of the generated distributable bundle.
 - `skills_path`: relative directory in the artifact where Skills are written; `.` is allowed.
-- `local_skill_roots`: non-empty list of declarative, side-effect-free local installation resolvers. `home-relative` resolves below the current user's home; optional or required `env` reads one named absolute-path environment variable.
+- `local_skill_roots`: non-empty list of declarative, side-effect-free local installation resolvers. `home-relative` resolves below the current user's home; optional or required `env` reads one named absolute-path environment variable (or an absolute base directory), with optional safe relative `path` appended to it and optional `default_home` used as a home-relative fallback when the variable is unset. A `default_home` fallback cannot be combined with a required variable.
 - `root_overlay`: optional directory copied once to the artifact root.
 - `skill_overlay`: optional directory copied into every generated Skill.
 - `skill_append`: optional Markdown fragment appended to every generated `SKILL.md`.
@@ -52,12 +52,15 @@ Run:
 python3 scripts/agent_build.py --list
 python3 scripts/agent_build.py --check
 python3 scripts/agent_build.py codex
+python3 scripts/agent_build.py dsh --skill sync-skills
+python3 scripts/agent_build.py opencode --skill sync-skills
 python3 scripts/agent_build.py workbuddy --skill sync-skills
+python3 scripts/agent_build.py workbuddy-ai --skill sync-skills
 ```
 
 For each selected Skill, the builder:
 
-1. copies the portable source while excluding `agent-builds/`;
+1. copies the portable source while excluding `agent-builds/` and the root `pr-review-loop.yml` policy of the Skill identified by `metadata.sync_id: pr-review-loop` (including after a rename);
 2. applies the adapter-wide Skill overlay;
 3. applies `agent-builds/<agent>/` for that Skill;
 4. appends adapter-wide and per-Skill instruction fragments;
@@ -102,6 +105,21 @@ dist/workbuddy/
   .agent-build.json
   <skill>/
     SKILL.md
+
+dist/workbuddy-ai/
+  .agent-build.json
+  <skill>/
+    SKILL.md
+
+dist/dsh/
+  .agent-build.json
+  <skill>/
+    SKILL.md
+
+dist/opencode/
+  .agent-build.json
+  <skill>/
+    SKILL.md
 ```
 
 Generated output is ignored by Git. Installation commands belong to their adapter documentation or packaging layer; portable Skill READMEs describe how to use the workflow, not how a specific Agent installs it.
@@ -111,3 +129,40 @@ After a successful build, the builder prints the machine-local `skill_sync.py re
 ### Codex local roots (adapter 1.1.1)
 
 As checked on 2026-09-08, the [official Skills documentation](https://learn.chatgpt.com/docs/build-skills) lists `$HOME/.agents/skills` as the user scope (the former `developers.openai.com/codex/skills` URL redirects there). Adapter 1.1.1 discovers this root and retains `.codex/skills` for legacy local installations. A physical root shared with another adapter retains both Agent IDs. This describes inventory configuration, not a claim that every historical client version loads the same directories.
+
+### WorkBuddy local roots (adapter 1.1.1)
+
+As checked on 2026-09-17, China `WorkBuddy.app` (`com.tencent.workbuddy.mac`) uses `dataFolderName` `.workbuddy`. Adapter 1.1.1 inventories `~/.workbuddy/skills` for that product and retains `~/.agents/skills` so 1.1.0 `workbuddy` installs remain valid. A physical root shared with Codex keeps both Agent IDs; do not retarget those 1.1.0 installs to `codex`. International WorkBuddy AI is a different Agent (`workbuddy-ai`) and is not claimed by this adapter. Do not attach the process-injected `WORKBUDDY_CONFIG_DIR` variable to this adapter; a custom directory must be registered with `link-location`.
+
+### WorkBuddy AI local roots (adapter 1.0.0)
+
+As checked on 2026-09-17, international `WorkBuddy AI.app` (`com.workbuddy.workbuddy-ai`) uses `dataFolderName` / `customUserDataDir` `.workbuddy-ai`. Adapter 1.0.0 inventories `~/.workbuddy-ai/skills` for that product. China WorkBuddy remains `workbuddy`. The two products share the environment variable name `WORKBUDDY_CONFIG_DIR` at process injection time; this adapter therefore does not read that variable. A custom directory must be registered with `link-location`.
+
+### DeepSeek Harness local roots (adapter 1.0.0)
+
+As checked on 2026-10-19 against the `@deepseek-ai/dsh-skill-filesystem` provider `0.2.0-rc.2` bundled in DeepSeek Harness `0.2.0-rc.2`, the Harness discovers one level of directory-bundle (`<name>/SKILL.md`) and flat Markdown (`<name>.md`) Skills from project roots `<projectRoot>/.dsh/skills` and `<projectRoot>/.agents/skills`, configured custom roots, and user roots `$DSH_HOME/skills` (default `~/.dsh/skills`) and `$DSH_AGENTS_HOME/skills` (default `~/.agents/skills`). Adapter 1.0.0 inventories directory-bundle Skills under the two default user roots for machine-local relationship reporting; project roots belong to the report's explicit project arguments. A physical root shared with Codex and WorkBuddy retains all Agent IDs. Do not attach the `DSH_HOME` or `DSH_AGENTS_HOME` variables to this adapter: `DSH_HOME` is injected into model-facing shells and `DSH_AGENTS_HOME` is an optional process-environment override, so neither is a stable inventory root. A custom directory is not auto-inventoried; add it to the report as an explicit project or external location (or with `--local-root`). Local-install registration and `repair-agent-install` accept only the adapter-declared roots. The adapter writes a plain Skill collection (`skills_path: "."`) because each Skill installs directly under a discovered user root.
+
+### OpenCode local roots (adapter 1.0.0)
+
+As checked on 2026-10-19 against the [OpenCode V2 Skills documentation](https://opencode.ai/v2/docs/skills) and the installed OpenCode V2 runtime on 2026-12-15, OpenCode discovers Skills globally from `~/.config/opencode/skills` (or `$XDG_CONFIG_HOME/opencode/skills` when `XDG_CONFIG_HOME` is set) plus the global compatibility roots `~/.claude/skills` and `~/.agents/skills`, and per project from `.opencode/skills`, `.claude/skills`, and `.agents/skills` searched from the current directory to the filesystem root; every source accepts a `<name>/SKILL.md` directory bundle and a flat `<name>.md` file. Adapter 1.0.0 inventories the three global roots for machine-local relationship reporting as directory bundles, which is the shape this builder emits; the native root resolves from `XDG_CONFIG_HOME` with `~/.config` as its default. Flat Markdown copies are not represented by the directory-bundle relationship inventory; nested grouping directories and project sources are not part of the default inventory and can be added through the report's explicit project or external arguments (or `--local-root`). OpenCode ranks the native global root above both compatibility roots and loads the later source when duplicate Skill IDs exist; `~/.agents/skills` is shared with Codex, DeepSeek Harness, and WorkBuddy and retains all of those Agent IDs, while `~/.claude/skills` is claimed by this adapter alone because it is a documented OpenCode global source and no other adapter here declares it. A directory added through the `skills` array in `opencode.json`, an HTTP skill catalog, MCP-provided or Console-shared Skills, a system configuration directory, or a config directory replaced through `OPENCODE_CONFIG_DIR` is not auto-inventoried; add it to the report as an explicit project or external location (or with `--local-root`). Local-install registration and `repair-agent-install` accept only the adapter-declared roots; prefer the native root so compatibility roots do not collide with another Agent. The adapter writes a plain Skill collection (`skills_path: "."`) because each generated Skill installs directly under a discovered global root, where OpenCode derives the Skill ID from the directory name.
+
+## Development Origin And Install Freshness
+
+Manifest-v2 builds additionally record generated-file execute bits in `output_modes`, a top-level `source` object containing Git
+origin evidence, and each Skill records `input_digest` over portable source,
+overrides, adapter inputs, builder code and execute bits. These additive fields do not alter
+portable metadata or output digests. Older manifests remain inventory-readable,
+but repair requires rebuilding to obtain input evidence. A clean configured
+default branch is `mainline`; this is not certification of an official release.
+
+Repair compares current selected inputs before any snapshot or registry write,
+including already-current installs. Development or unknown builds require
+`--allow-development` for a test install; replacing differing files separately
+requires `--discard-local-changes`. The external registry stores build-time and
+installation-time origins and digests, and rollback restores prior provenance.
+
+Relationship reports expose recorded/current input digests and mark mismatches stale. Generated-mode evidence is validated before accepting any records from an Agent build. All content and mode consumers share recursive transient-path exclusions.
+
+New Agent snapshots include `original_modes`; snapshot creation verifies copied modes and rollback rejects mode drift before writes. Legacy snapshots without this evidence retain their previous compatibility behavior.
+
+Build publication moves an existing artifact into a private backup before publishing the staged result. A failed publication restores that backup; if restoration also fails, both previous and new artifacts remain at the reported recovery paths.

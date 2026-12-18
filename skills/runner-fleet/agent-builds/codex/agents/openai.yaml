@@ -1,0 +1,4 @@
+interface:
+  display_name: "Runner Fleet"
+  short_description: "为个人私有仓库选择当前可用的自托管设备并接入 GitHub Actions"
+  default_prompt: "请用 $runner-fleet 检查当前仓库的可用设备，并为 GitHub Actions 准备合适的工作流。"
