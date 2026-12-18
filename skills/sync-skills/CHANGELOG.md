@@ -6,6 +6,12 @@ version, date, and a change summary.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
+- Change-Type: feature
+- Summary: Complete repository-to-machine sync instructions with declared-Builder coverage, selected install verification, and diagnosis of stale registrations, retired Skills, and unrelated local metadata warnings. Add an offline HTML relationship dashboard with search, abnormal-Skill filtering, dynamic Builder columns, full installation provenance, and warning details.
+- Compatibility: Existing triggers, JSON report schema, Markdown output, explicit json/markdown/both selections, exit codes, state formats, replacement authorization, and snapshot contracts remain supported. Optional html/all format choices are added; default report paths add an html key and mutation-triggered refreshes generate all three formats. No migration or new dependency is required. HTML shares protected paths, private permissions, and transactional replacement/recovery with existing formats. Inventory stays read-only with respect to builds and installations.
+
 ## [0.6.0] - 2026-12-15
 
 - Change-Type: feature
