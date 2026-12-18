@@ -6,6 +6,26 @@ version, date, and a change summary.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+- Change-Type: feature
+- Summary: Support optional safe relative `path` and `default_home` fallback fields in optional `env` adapter root resolvers, reject malformed `path`/`default_home` values consistently with the builder, and add OpenCode local-role sync guidance.
+- Compatibility: Existing adapter manifests, sync workflows, and reports remain valid; the new resolver fields are optional and existing adapters do not declare them. A `default_home` fallback requires an absolute `HOME`, and malformed resolver fields fail closed before any state mutation.
+
+## [0.5.0] - 2026-12-14
+
+- Change-Type: feature
+- Summary: Record an abandoned Agent install path when a local location starts managing another path, report it from `link-location`, `repair-agent-install`, `status`, and `relationships`, and add an explicit `--prune-retired` that snapshots and deletes only a copy carrying this group's `metadata.sync_id`.
+- Compatibility: Existing registries and commands keep working; the new registry key is optional and new output fields are additive. `status` now reports a group as not clean while an abandoned install still exists, which is the behavior the previous release should have had. Nothing is deleted without `--prune-retired`.
+- Tests: `tests/sync-skills-retired-installs.sh` covers retire-and-report, the `status` classification, identity refusal, re-registration, and the snapshotted prune.
+
+### Retired installs
+
+- Renaming a Skill and retargeting its location no longer leaves the previous directory discoverable under the old name without any report.
+- `link-location` and `repair-agent-install` return `retired_paths` and `orphaned_installs`; `status` adds `retired_installs`, `retired_paths`, and `orphaned_installs`, and `clean` requires that no orphan remains.
+- `relationships` lists orphans and `--strict` treats them as non-clean.
+- Pruning refuses a symlink, a path without `SKILL.md`, and a copy whose `metadata.sync_id` belongs to another Skill; each removal is preceded by a verified snapshot under `snapshots/<sync-id>/`.
+
 - Preserve the previous build artifact until publication succeeds; restore it after publication failure and retain both recovery paths if restoration also fails. Add publication and recovery fault regressions.
 
 - Review fixes: compare recorded and current input fingerprints in relationship reports and their contract validator; attest generated file execute bits in manifests and original snapshot modes before trusting an artifact or restoring a snapshot; share recursive transient-path exclusions across builder, fingerprints, digests, snapshots and rollback. Test public repair from all four distributed adapters outside the checkout with Git removed from PATH.

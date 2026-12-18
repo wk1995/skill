@@ -3,7 +3,7 @@ name: source-version-train
 description: Orchestrate source code from a requirement branch through a visible publish PR, a hidden release candidate, packaging and publish interfaces, and an immutable source tag. Use for feature/bugfix branches, dev and publish PRs, code gates, version metadata, or source tags; do not use to implement packaging or a publish destination.
 metadata:
   sync_id: "android-code-release-train"
-  version: "3.0.0"
+  version: "3.0.1"
   urls:
     - type: repository
       value: https://github.com/wk1995/skill.git

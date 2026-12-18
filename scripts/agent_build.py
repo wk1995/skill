@@ -97,10 +97,17 @@ def read_adapter(platform: str) -> tuple[Path, dict[str, object]]:
             require(set(resolver) == {"type", "path"}, f"{field} has unsupported fields")
             relative_path(resolver.get("path"), f"{field}.path")
         elif resolver_type == "env":
-            require(set(resolver).issubset({"type", "name", "required"}), f"{field} has unsupported fields")
+            require(set(resolver).issubset({"type", "name", "required", "path", "default_home"}),
+                    f"{field} has unsupported fields")
             require(isinstance(resolver.get("name"), str) and ENV_NAME_PATTERN.fullmatch(resolver["name"]) is not None,
                     f"{field}.name must be an uppercase environment variable name")
             require(isinstance(resolver.get("required", False), bool), f"{field}.required must be boolean")
+            if "path" in resolver:
+                relative_path(resolver.get("path"), f"{field}.path")
+            if "default_home" in resolver:
+                relative_path(resolver.get("default_home"), f"{field}.default_home")
+                require(not resolver.get("required", False),
+                        f"{field} cannot combine required env with default_home")
         else:
             raise BuildError(f"{field}.type must be 'home-relative' or 'env'")
     for field in ("root_overlay", "skill_overlay", "skill_append"):
