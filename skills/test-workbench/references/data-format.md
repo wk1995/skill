@@ -10,7 +10,7 @@ The executable field contract is `CONTRACT.data` in [workflow.mjs](../assets/wor
 
 | Value | Contract |
 | --- | --- |
-| Skill `metadata.version` | Skill release version, currently `0.0.7`; independent from data versions |
+| Skill `metadata.version` | Skill release version, currently `0.1.0`; independent from data versions |
 | Archive `schemaVersion` | Integer `1` |
 | Round `workflow.version` | Integer `1` for managed execution; omission identifies legacy history only |
 | Conclusion `format` / `version` | `ci-package-test/conclusions` / integer `1` |
@@ -27,7 +27,7 @@ The [execution-quality procedures](execution-quality.md) use supported definitio
 
 ## 1. Test-case definition
 
-A case belongs to a plan. The required plan fields are `id`, `revision`, `version`, `title`, `source`, `build`, `pr` and `cases`. `build`/`pr` may be empty strings; `cases` is an array. Focused rounds require an explicit nonempty selection and its prerequisite closure; historical rounds without selection retain the smoke requirement. Keep a case definition's outcome separate from every execution result.
+A case belongs to a plan. The required plan fields are `id`, `revision`, `version`, `title`, `source`, `build`, `pr` and `cases`. `build`/`pr` may be empty strings; `cases` is an array. Focused rounds require an explicit nonempty selection and its prerequisite closure; historical rounds without selection retain the smoke requirement. A case definition cannot contain `status`, `result` or `observations`. Record outcomes in the owning round’s observations.
 
 | Case field | Required | Type / meaning |
 | --- | --- | --- |

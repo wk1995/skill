@@ -3,7 +3,7 @@ name: test-workbench
 description: Manage a reusable web testing workbench with standardized cases, execution records and revision-bound summaries. Freeze explicitly selected round scope and prerequisite cases; coordinate dependencies, next-test guidance, environments, Issue evidence, web/native annotations and repeat testing, using GitHub Issues by default or repository files. Verify shared historical rounds against the delivered source. Connect exact CI packages and PR changes across platforms when requested; external publication requires an explicit request.
 metadata:
   sync_id: "android-ci-fir-test"
-  version: "0.0.7"
+  version: "0.1.0"
   triggering:
     include:
       - Build a test package through CI from a selected source ref for any platform or distribution channel.

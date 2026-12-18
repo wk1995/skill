@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- No unreleased changes.
+
+## [0.1.0] - 2026-12-18
+
+- Change-Type: initial
+- Summary: Introduce a reusable testing workbench with focused rounds, dependency checks, execution history, evidence and revision-bound conclusions backed by GitHub Issues or repository files.
+- Compatibility: First experimental release on the default branch. The 0.0.x entries below describe development builds. Keep the existing sync ID, schema and workflow version 1. Supported 0.0.7 data needs no migration. Upgrade earlier callers to explicit selection and back up archives before switching readers. Map nonstandard case-level execution fields to verified observations before import.
+- Preserve plan order when editing one of several plans. Reject execution fields in definitions and refresh Git commit availability after initialization, saves and commits.
 - Add an example handoff that keeps code integration, original-path retest and candidate-specific release acceptance independent.
 - Verify shared historical rounds from the committed files or published Issue snapshots, and identify missing source data before opening a historical link.
 - Define shared next-round preparation context and acceptance checks for webpage, WebMCP and API integrations.

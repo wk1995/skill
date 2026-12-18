@@ -2,7 +2,7 @@
 
 Language: **English** | [简体中文](README.zh-CN.md)
 
-`test-workbench` manages a reusable web testing process with standardized cases, execution records and revision-bound summaries. It organizes versions, plans, rounds, environments/devices, dependencies, next-test guidance, Issue evidence and annotations, and connects CI packages and PR changes across platforms when requested. Ordinary CI archives artifacts; external publication requires an explicit request. Current Skill version: `0.0.7`.
+`test-workbench` manages a reusable web testing process with standardized cases, execution records and revision-bound summaries. It organizes versions, plans, rounds, environments/devices, dependencies, next-test guidance, Issue evidence and annotations, and connects CI packages and PR changes across platforms when requested. Ordinary CI archives artifacts; external publication requires an explicit request. Current Skill version: `0.1.0`.
 
 ## How To Use It
 
@@ -22,6 +22,8 @@ Keep our selected screenshot storage, one-file-per-round/current-result policy a
 ```
 
 Requests to implement a complete test process or web display deliver a working web workbench, reusing an existing implementation or adapting the bundled [template](assets/workbench/). Assessment/explanation requests return findings and examples; design requests return a proposal. They do not themselves start a site, CI, test-data writes or device operations. Build-only requests produce artifacts. Installation, execution, environment deployment and external publication follow the requested scope. Build defaults follow the explicit user choice, applicable project instructions and documented test-package mode, with Release as the supported fallback.
+
+The first experimental release includes per-change round history and read-only verification of delivered archives. When upgrading a development workspace, keep execution fields such as `status`, `result` and `observations` out of case definitions. Back up nonstandard archives and map those fields to verified execution records before importing.
 
 Version 0.0.7 corrects automatic scope expansion: enter explicit case IDs and source, preview requested cases, prerequisite additions and exclusions, then confirm creation. Outcome routes never add cases; external targets show out-of-scope guidance. Full regression requires explicit selection; summaries show frozen scope. Direct callers now use `selection: {source, planRevision, cases}`; old `changedIds`/`includeUnfinished` shortcuts reject. Historical archives remain readable, but older readers cannot read new focused rounds without smoke or with external routes. Upgrade all shared readers/writers and retain backups before creating focused rounds. See [round scope and compatibility](references/test-rounds.md).
 
