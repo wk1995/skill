@@ -1443,6 +1443,24 @@ class ReviewRegressions(unittest.TestCase):
                         self.run_cli("sync", "alpha", "--source", "repo")
                 self.assertEqual(rel.digest_tree(outside_install), outside_before)
 
+        # Stale local record assigning an Agent ID whose roots do not contain the target
+        # must fall back to the matching root's Agent rather than recommending an unusable repair.
+        shutil.copytree(ROOT / "platforms/workbuddy-ai", self.project / "platforms/workbuddy-ai")
+        wb_ai_install = home / ".workbuddy-ai/skills/alpha"
+        wb_ai_install.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(self.project / "dist/antigravity/alpha", wb_ai_install)
+        self.registry["groups"]["alpha"]["roles"]["local"] = str(wb_ai_install)
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:stale": {
+                "kind": "local", "agent_id": "codex",
+                "derived_from": "build:codex", "path": str(wb_ai_install),
+            }
+        }
+        self.save()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            with self.assertRaisesRegex(SystemExit, "build workbuddy-ai and use repair-agent-install instead"):
+                self.run_cli("sync", "alpha", "--source", "repo")
+
     def test_missing_target_case_alias_and_occupied_location_id_rejected(self):
         home = self.root / "home"
         shared_root = home / ".agents/skills"
@@ -1513,8 +1531,67 @@ class ReviewRegressions(unittest.TestCase):
             self.assertEqual(Path(res["target_path"]), native_root / "alpha")
             self.assertFalse(lower_missing.exists())
 
-        # Part 2 (R2-3): Legacy roles.local synthesizing an occupied location ID (owned by another Agent)
-        # must be rejected before any write on already-current, --discard-local-changes, and rollback.
+            # Rollback must also reject same-path alias conflict before any mutation.
+            alias_snap = sync.create_agent_install_snapshot(
+                self.state, "alpha", "antigravity", native_root / "alpha",
+                {"build_id": "build:antigravity", "output_digest": rel.digest_tree(native_root / "alpha")},
+            )
+            self.registry["groups"]["alpha"]["roles"]["local"] = str(lower_missing)
+            self.registry["groups"]["alpha"]["locations"] = {
+                "local:codex": {
+                    "kind": "local", "agent_id": "codex",
+                    "derived_from": "build:codex", "path": str(upper_missing),
+                },
+                "local:antigravity": {
+                    "kind": "local", "agent_id": "antigravity",
+                    "derived_from": "build:antigravity", "path": str(lower_missing),
+                },
+            }
+            self.save()
+            before_alias_reg = (self.state / "registry.json").read_bytes()
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                with self.assertRaisesRegex(SystemExit, "target path is already registered as 'local:codex'"):
+                    self.run_cli("rollback", "alpha", "--snapshot", alias_snap, "--roles", "local")
+            self.assertEqual((self.state / "registry.json").read_bytes(), before_alias_reg)
+
+        # Case-only equality aliases must be treated as within each other by path_is_within
+        # so --prune-retired cannot delete a newly registered differently-capitalized directory.
+        retired_lower = self.root / "retired-dir/alpha"
+        retired_lower.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(self.project / "dist/antigravity/alpha", retired_lower)
+        retired_upper = self.root / "Retired-Dir/alpha"
+        with patch.object(Path, "exists", lambda p: True if p == retired_upper else real_exists(p)), \
+             patch.object(os.path, "samefile", lambda a, b: True if {Path(a), Path(b)} == {retired_lower, retired_upper} else real_samefile(a, b)):
+            self.assertTrue(sync.path_is_within(retired_lower, retired_upper))
+            self.assertTrue(rel.path_is_within(retired_lower, retired_upper))
+            self.registry["groups"]["alpha"]["locations"] = {
+                "external:alias": {"kind": "external", "source_id": "alias", "path": str(retired_upper)},
+            }
+            self.registry["groups"]["alpha"]["retired_installs"] = [
+                {"path": str(retired_lower), "agent_id": "antigravity", "location_id": "local:antigravity"}
+            ]
+            self.save()
+            with self.assertRaisesRegex(SystemExit, "retired install would overlap a managed or retired location"):
+                sync.plan_retired_installs(
+                    self.state, "alpha", self.registry["groups"]["alpha"], self.project, registry=self.registry
+                )
+            self.assertTrue(retired_lower.exists())
+
+        # _is_case_insensitive_mount must not cross a mount boundary into candidate.parent.
+        mount_root = self.root / "MountRoot"
+        mount_root.mkdir()
+        real_stat = Path.stat
+        def crossed_mount_stat(path_obj, *args, **kwargs):
+            st = real_stat(path_obj, *args, **kwargs)
+            if path_obj == mount_root:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 999, *st[3:]))
+            return st
+        with patch.object(Path, "stat", crossed_mount_stat):
+            self.assertFalse(rel._is_case_insensitive_mount(mount_root))
+
+        # Part 2 (R2-3 & R3-2): Legacy roles.local synthesizing an occupied location ID
+        # (owned by another Agent or malformed JSON null) must be rejected before any write
+        # on already-current, --discard-local-changes, native init, and rollback.
         ag_legacy = native_root / "alpha"
         if ag_legacy.exists():
             shutil.rmtree(ag_legacy)
@@ -1534,24 +1611,33 @@ class ReviewRegressions(unittest.TestCase):
             "path": str(codex_other),
             "provenance": {"marker": "keep-codex"},
         }
-        self.registry["groups"]["alpha"]["roles"]["local"] = str(ag_legacy)
-        self.registry["groups"]["alpha"]["locations"] = {"local:antigravity": occupied_record}
-        self.save()
-        before_reg = (self.state / "registry.json").read_bytes()
+        for slot_value in (occupied_record, None):
+            with self.subTest(slot_value=slot_value):
+                self.registry["groups"]["alpha"]["roles"]["local"] = str(ag_legacy)
+                self.registry["groups"]["alpha"]["locations"] = {"local:antigravity": slot_value}
+                self.save()
+                before_reg = (self.state / "registry.json").read_bytes()
+                (ag_legacy / "LOCAL.txt").unlink(missing_ok=True)
+                with patch.dict(os.environ, {"HOME": str(home)}):
+                    with self.assertRaisesRegex(SystemExit, "location ID 'local:antigravity'"):
+                        self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
+                    (ag_legacy / "LOCAL.txt").write_text("keep", encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "location ID 'local:antigravity'"):
+                        self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity", "--discard-local-changes")
+                    with self.assertRaisesRegex(SystemExit, "location ID 'local:antigravity'"):
+                        self.run_cli("rollback", "alpha", "--snapshot", snap, "--roles", "local")
+                self.assertEqual((self.state / "registry.json").read_bytes(), before_reg)
+                self.assertEqual((ag_legacy / "LOCAL.txt").read_text(encoding="utf-8"), "keep")
 
+        # Also test null slot blocking native auto-initialization when roles.local is absent.
+        self.registry["groups"]["alpha"]["roles"].pop("local", None)
+        self.registry["groups"]["alpha"]["locations"] = {"local:antigravity": None}
+        self.save()
+        before_null_reg = (self.state / "registry.json").read_bytes()
         with patch.dict(os.environ, {"HOME": str(home)}):
-            # already-current branch rejected before registry write
-            with self.assertRaisesRegex(SystemExit, "location ID 'local:antigravity' is already registered"):
+            with self.assertRaisesRegex(SystemExit, "location ID 'local:antigravity'"):
                 self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
-            # --discard-local-changes branch rejected before snapshot or install
-            (ag_legacy / "LOCAL.txt").write_text("keep", encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "location ID 'local:antigravity' is already registered"):
-                self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity", "--discard-local-changes")
-            # rollback rejected before provenance or filesystem write
-            with self.assertRaisesRegex(SystemExit, "location ID 'local:antigravity' is already registered"):
-                self.run_cli("rollback", "alpha", "--snapshot", snap, "--roles", "local")
-        self.assertEqual((self.state / "registry.json").read_bytes(), before_reg)
-        self.assertEqual((ag_legacy / "LOCAL.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual((self.state / "registry.json").read_bytes(), before_null_reg)
 
     def test_native_repair_refuses_conflicting_owners_before_any_change(self):
         group = self.registry["groups"]["alpha"]

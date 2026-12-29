@@ -92,6 +92,11 @@ def _is_case_insensitive_mount(existing_path: Path) -> bool:
             break
         swapped_name = candidate.name.swapcase()
         if swapped_name and swapped_name != candidate.name:
+            try:
+                if candidate.parent.stat().st_dev != base_dev:
+                    break
+            except OSError:
+                break
             swapped = candidate.with_name(swapped_name)
             try:
                 if swapped.exists() and not swapped.is_symlink() and os.path.samefile(candidate, swapped):

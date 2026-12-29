@@ -34,6 +34,7 @@ from skill_relationships import (  # noqa: E402
     is_local_review_policy,
     load_adapters,
     normalized_absolute,
+    path_is_within as relationship_path_is_within,
     read_builds,
     same_location as relationship_same_location,
 )
@@ -201,15 +202,8 @@ def paths_refer_to_same_location(first: Path, second: Path) -> bool:
 
 
 def path_is_within(child: Path, parent: Path) -> bool:
-    """Return whether child is below parent, including case-insensitive aliases."""
-    child_real = child.expanduser().resolve()
-    parent_real = parent.expanduser().resolve()
-    if is_relative_to(child_real, parent_real):
-        return True
-    return any(
-        paths_refer_to_same_location(candidate, parent_real)
-        for candidate in child_real.parents
-    )
+    """Return whether child is below or equal to parent, including case-insensitive aliases."""
+    return relationship_path_is_within(child, parent)
 
 
 def normalized_role_paths(roles: dict[str, str]) -> dict[str, str]:
@@ -2136,8 +2130,8 @@ def validate_agent_location_slot(
     locations = group.get("locations", {})
     if not isinstance(locations, dict):
         raise SystemExit("malformed locations registry; refusing mutation")
-    recorded = locations.get(location_id)
-    if recorded is not None:
+    if location_id in locations:
+        recorded = locations[location_id]
         recorded_path = (
             Path(str(recorded["path"])).expanduser().absolute()
             if isinstance(recorded, dict) and recorded.get("path")
@@ -2198,8 +2192,13 @@ def refuse_portable_sync_to_agent_install(
             if path_is_within(target, Path(root["path"]))
         })
         if is_explicit_local or matching_agents:
-            if len(registered_owners) == 1:
-                agent_hint = registered_owners[0]
+            valid_owners = [
+                owner
+                for owner in registered_owners
+                if not matching_agents or owner in matching_agents
+            ]
+            if len(valid_owners) == 1:
+                agent_hint = valid_owners[0]
             elif len(matching_agents) == 1:
                 agent_hint = matching_agents[0]
             elif is_explicit_local and not matching_agents:
@@ -2355,8 +2354,9 @@ def resolve_agent_install_target(
         raise SystemExit("automatic installation requires a unique portable Skill source")
     location_id, target = preferred_native_install(agent_id, skill_name, roots)
     locations = group.get("locations", {})
-    recorded = locations.get(location_id)
-    if (recorded is not None or same_path_location_ids(locations, target, location_id)
+    if not isinstance(locations, dict):
+        raise SystemExit("malformed locations registry; refusing mutation")
+    if (location_id in locations or same_path_location_ids(locations, target, location_id)
             or any(paths_refer_to_same_location(target, Path(path)) for path in group.get("roles", {}).values())):
         raise SystemExit(
             f"location ID {location_id!r} or its target is already registered; "
