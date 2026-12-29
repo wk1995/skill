@@ -1208,7 +1208,14 @@ class ReviewRegressions(unittest.TestCase):
     def test_antigravity_native_root_init_repair_and_undeclared_root_rejection(self):
         home = self.root / "home"
         native_root = home / ".gemini/config/skills"
+        shared_root = home / ".agents/skills"
         native_root.mkdir(parents=True)
+        shared_root.mkdir(parents=True)
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text(encoding="utf-8"))
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".agents/skills"})
+        codex_adapter.write_text(json.dumps(codex_data), encoding="utf-8")
+        builder.build("codex", [], None, True)
         platform = self.project / "platforms/antigravity"
         shutil.copytree(ROOT / "platforms/antigravity", platform)
         builder.build("antigravity", [], None, False)
@@ -1230,13 +1237,15 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual((self.state / "registry.json").read_bytes(), before_registry)
         self.assertFalse(cli_only_target.exists())
 
-        # Unregistered antigravity install auto-initializes into its single native root.
+        # Unregistered antigravity install auto-initializes into its single native root
+        # even when the shared ~/.agents/skills compatibility root also exists.
         install = native_root / "alpha"
         with patch.dict(os.environ, {"HOME": str(home)}):
             code, init_result = self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
         self.assertEqual(code, 0, init_result)
         self.assertEqual(init_result["status"], "reinstalled")
         self.assertEqual(Path(init_result["target_path"]), install)
+        self.assertFalse((shared_root / "alpha").exists())
         self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
         self.assertEqual(rel.execution_modes(install), rel.execution_modes(built))
         saved_registry = json.loads((self.state / "registry.json").read_text(encoding="utf-8"))
@@ -1274,6 +1283,147 @@ class ReviewRegressions(unittest.TestCase):
             code, after_repair = self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
         self.assertEqual(code, 0, after_repair)
         self.assertEqual(after_repair["status"], "already-current")
+
+    def test_unregistered_agent_does_not_hijack_other_agents_explicit_shared_install(self):
+        home = self.root / "home"
+        shared_root = home / ".agents/skills"
+        native_root = home / ".gemini/config/skills"
+        shared_root.mkdir(parents=True)
+        native_root.mkdir(parents=True)
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text(encoding="utf-8"))
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".agents/skills"})
+        codex_adapter.write_text(json.dumps(codex_data), encoding="utf-8")
+        for name in ("antigravity", "dsh", "opencode", "workbuddy"):
+            shutil.copytree(ROOT / "platforms" / name, self.project / "platforms" / name)
+        for name in ("codex", "antigravity", "dsh", "opencode", "workbuddy"):
+            builder.build(name, [], None, True)
+
+        codex_shared = shared_root / "alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", codex_shared)
+        codex_before = rel.digest_tree(codex_shared)
+        other_paths = {
+            "dsh": home / ".dsh/skills/alpha",
+            "opencode": home / ".config/opencode/skills/alpha",
+            "workbuddy": home / ".workbuddy/skills/alpha",
+        }
+        for name, dest in other_paths.items():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(self.project / "dist" / name / "alpha", dest)
+
+        def reset_registry():
+            self.registry["groups"]["alpha"]["roles"]["local"] = str(codex_shared)
+            self.registry["groups"]["alpha"]["locations"] = {
+                "local:codex": {
+                    "kind": "local", "agent_id": "codex",
+                    "derived_from": "build:codex", "path": str(codex_shared),
+                },
+                **{
+                    f"local:{name}": {
+                        "kind": "local", "agent_id": name,
+                        "derived_from": f"build:{name}", "path": str(dest),
+                    }
+                    for name, dest in other_paths.items()
+                },
+            }
+            self.save()
+
+        # Case 1: --discard-local-changes must initialize native ~/.gemini/config/skills/alpha
+        # and leave Codex's explicitly owned ~/.agents/skills/alpha untouched.
+        reset_registry()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            code, result = self.run_cli(
+                "repair-agent-install", "alpha", "--agent", "antigravity", "--discard-local-changes"
+            )
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "reinstalled")
+        self.assertEqual(Path(result["target_path"]), native_root / "alpha")
+        self.assertEqual(rel.digest_tree(codex_shared), codex_before)
+        self.assertEqual(rel.digest_tree(native_root / "alpha"), rel.digest_tree(self.project / "dist/antigravity/alpha"))
+        saved = json.loads((self.state / "registry.json").read_text(encoding="utf-8"))
+        self.assertEqual(Path(saved["groups"]["alpha"]["locations"]["local:codex"]["path"]), codex_shared)
+        self.assertEqual(Path(saved["groups"]["alpha"]["locations"]["local:antigravity"]["path"]), native_root / "alpha")
+
+        # Case 2: Even when Codex's shared path happens to contain Antigravity bytes,
+        # already-current must not attach a second location ID for antigravity onto codex's path.
+        shutil.rmtree(native_root / "alpha")
+        shutil.rmtree(codex_shared)
+        shutil.copytree(self.project / "dist/antigravity/alpha", codex_shared)
+        reset_registry()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            code, result = self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "reinstalled")
+        self.assertEqual(Path(result["target_path"]), native_root / "alpha")
+        saved = json.loads((self.state / "registry.json").read_text(encoding="utf-8"))
+        self.assertEqual(Path(saved["groups"]["alpha"]["locations"]["local:codex"]["path"]), codex_shared)
+        self.assertEqual(Path(saved["groups"]["alpha"]["locations"]["local:antigravity"]["path"]), native_root / "alpha")
+
+        # Case 3: Pre-existing duplicate same-path ownership in locations is rejected
+        # before any mutation on both repair-agent-install and rollback.
+        snap = sync.create_agent_install_snapshot(
+            self.state, "alpha", "antigravity", codex_shared,
+            {"build_id": "build:antigravity", "output_digest": rel.digest_tree(codex_shared)},
+        )
+        reset_registry()
+        self.registry["groups"]["alpha"]["locations"]["local:antigravity"] = {
+            "kind": "local", "agent_id": "antigravity",
+            "derived_from": "build:antigravity", "path": str(codex_shared),
+        }
+        self.save()
+        before_reg = (self.state / "registry.json").read_bytes()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            with self.assertRaisesRegex(SystemExit, "already registered as"):
+                self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
+            with self.assertRaisesRegex(SystemExit, "already registered as"):
+                self.run_cli("rollback", "alpha", "--snapshot", snap, "--roles", "local")
+        self.assertEqual((self.state / "registry.json").read_bytes(), before_reg)
+
+    def test_portable_sync_refusal_prefers_registered_owner_over_alphabetical_agent(self):
+        home = self.root / "home"
+        shared_root = home / ".agents/skills"
+        native_root = home / ".gemini/config/skills"
+        shared_root.mkdir(parents=True)
+        native_root.mkdir(parents=True)
+        codex_adapter = self.project / "platforms/codex/adapter.json"
+        codex_data = json.loads(codex_adapter.read_text(encoding="utf-8"))
+        codex_data["local_skill_roots"].append({"type": "home-relative", "path": ".agents/skills"})
+        codex_adapter.write_text(json.dumps(codex_data), encoding="utf-8")
+        shutil.copytree(ROOT / "platforms/antigravity", self.project / "platforms/antigravity")
+        builder.build("codex", [], None, True)
+        builder.build("antigravity", [], None, False)
+
+        shared_install = shared_root / "alpha"
+        shutil.copytree(self.project / "dist/codex/skills/alpha", shared_install)
+        native_install = native_root / "alpha"
+        shutil.copytree(self.project / "dist/antigravity/alpha", native_install)
+
+        # Registered Codex owner on shared ~/.agents/skills must recommend codex, not antigravity.
+        self.registry["groups"]["alpha"]["roles"]["local"] = str(shared_install)
+        self.registry["groups"]["alpha"]["locations"] = {
+            "local:codex": {
+                "kind": "local", "agent_id": "codex",
+                "derived_from": "build:codex", "path": str(shared_install),
+            }
+        }
+        self.save()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            with self.assertRaisesRegex(SystemExit, "build codex and use repair-agent-install instead"):
+                self.run_cli("sync", "alpha", "--source", "repo")
+
+        # Unregistered shared-root copy must not arbitrarily recommend the alphabetically first Agent.
+        self.registry["groups"]["alpha"]["locations"] = {}
+        self.save()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            with self.assertRaisesRegex(SystemExit, "build the intended Agent and use repair-agent-install instead"):
+                self.run_cli("sync", "alpha", "--source", "repo")
+
+        # Exclusive native-root copy recommends its owning Agent.
+        self.registry["groups"]["alpha"]["roles"]["local"] = str(native_install)
+        self.save()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            with self.assertRaisesRegex(SystemExit, "build antigravity and use repair-agent-install instead"):
+                self.run_cli("sync", "alpha", "--source", "repo")
 
     def test_native_repair_refuses_conflicting_owners_before_any_change(self):
         group = self.registry["groups"]["alpha"]
@@ -2032,12 +2182,33 @@ class ReviewRegressions(unittest.TestCase):
         self.save()
         roots = self._adapter_roots()
         group = self.registry["groups"]["alpha"]
-        self.assertEqual(sync.registered_agent_install(group, "codex", roots)[1], legacy.expanduser().absolute())
+        # While WorkBuddy explicitly owns the shared legacy path, unregistered Codex
+        # must not inherit or hijack it.
         self.assertEqual(sync.registered_agent_install(group, "workbuddy", roots)[1], legacy.expanduser().absolute())
+        with self.assertRaisesRegex(SystemExit, "no registered local install for Agent 'codex'"):
+            sync.registered_agent_install(group, "codex", roots)
+
+        # Migrating WorkBuddy to its native product root leaves roles.local in place
+        # because Codex can resolve that vacated shared path, after which Codex
+        # inherits and repairs it cleanly without duplicate same-path ownership.
+        code, migrated = self.run_cli(
+            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
+            "--agent-id", "workbuddy", "--path", str(product), "--replace")
+        self.assertEqual(code, 0)
+        self.assertTrue(migrated["replaced"])
+        group = sync.load_registry(self.state)["groups"]["alpha"]
+        self.assertEqual(group["roles"]["local"], sync.normalized_absolute(legacy))
+        self.assertEqual(group["locations"]["local:workbuddy"]["path"], sync.normalized_absolute(product))
+        roots = self._adapter_roots()
+        self.assertEqual(sync.registered_agent_install(group, "codex", roots)[1], legacy.expanduser().absolute())
+        self.assertEqual(sync.registered_agent_install(group, "workbuddy", roots)[1], product.expanduser().absolute())
+
         code, repaired = self.run_cli("repair-agent-install", "alpha", "--agent", "codex")
         self.assertEqual(code, 0)
         self.assertEqual(repaired["status"], "already-current")
         self.assertEqual(Path(repaired["target_path"]), legacy.expanduser().absolute())
+        group = sync.load_registry(self.state)["groups"]["alpha"]
+        self.assertEqual(group["locations"]["local:codex"]["path"], sync.normalized_absolute(legacy))
 
         (legacy / "LOCAL.txt").write_text("legacy-snap")
         (product / "LOCAL.txt").write_text("product-live")
@@ -2047,18 +2218,6 @@ class ReviewRegressions(unittest.TestCase):
             {"build_id": "build:codex", "output_digest": rel.digest_tree(legacy)},
         )
         (legacy / "LOCAL.txt").write_text("legacy-live")
-        code, migrated = self.run_cli(
-            "link-location", "alpha", "--location-id", "local:workbuddy", "--kind", "local",
-            "--agent-id", "workbuddy", "--path", str(product), "--replace")
-        self.assertEqual(code, 0)
-        self.assertTrue(migrated["replaced"])
-        group = sync.load_registry(self.state)["groups"]["alpha"]
-        self.assertEqual(group["roles"]["local"], sync.normalized_absolute(legacy))
-        self.assertEqual(group["locations"]["local:workbuddy"]["path"], sync.normalized_absolute(product))
-        self.assertEqual(group["locations"]["local:codex"]["path"], sync.normalized_absolute(legacy))
-        roots = self._adapter_roots()
-        self.assertEqual(sync.registered_agent_install(group, "codex", roots)[1], legacy.expanduser().absolute())
-        self.assertEqual(sync.registered_agent_install(group, "workbuddy", roots)[1], product.expanduser().absolute())
         code, codex_again = self.run_cli(
             "repair-agent-install", "alpha", "--agent", "codex", "--discard-local-changes")
         self.assertEqual(code, 0)

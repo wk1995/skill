@@ -1129,6 +1129,12 @@ def rollback_agent_install(args: argparse.Namespace, registry: dict[str, Any], k
     if path_is_within(target, project_root) or path_is_within(project_root, target):
         raise SystemExit("Agent install must not overlap the portable project")
     validate_location_identity(registry, group_id(key, group), target)
+    conflicting_ids = same_path_location_ids(group.get("locations", {}), target, location_id)
+    if conflicting_ids:
+        raise SystemExit(
+            f"target path is already registered as {conflicting_ids[0]!r}; "
+            "retire or retarget that location first"
+        )
     if manifest.get("original_path") != normalized_absolute(target):
         raise SystemExit("snapshot original_path does not match the registered install")
     source = snapshot_dir / f"local-{agent_id}"
@@ -2140,22 +2146,35 @@ def refuse_portable_sync_to_agent_install(
     if source_role != "repo":
         return
     _, roots = adapter_roots_for_project(args)
-    explicit_local_paths = {
-        str(Path(location["path"]).expanduser().resolve())
+    explicit_local_owners: list[tuple[Path, str]] = [
+        (Path(str(location["path"])).expanduser().absolute(), str(location["agent_id"]))
         for location in group.get("locations", {}).values()
-        if isinstance(location, dict) and location.get("kind") == "local" and location.get("path")
-    }
+        if isinstance(location, dict)
+        and location.get("kind") == "local"
+        and location.get("path")
+        and location.get("agent_id")
+    ]
     for role, info in current.items():
         if role == source_role:
             continue
         target = Path(str(info["path"])).expanduser().resolve()
+        registered_owners = sorted({
+            owner
+            for owner_path, owner in explicit_local_owners
+            if paths_refer_to_same_location(target, owner_path)
+        })
         matching_agents = sorted({
             root["agent_id"]
             for root in roots
             if path_is_within(target, Path(root["path"]))
         })
-        if str(target) in explicit_local_paths or matching_agents:
-            agent_hint = matching_agents[0] if matching_agents else "the registered Agent"
+        if registered_owners or matching_agents:
+            if len(registered_owners) == 1:
+                agent_hint = registered_owners[0]
+            elif len(matching_agents) == 1:
+                agent_hint = matching_agents[0]
+            else:
+                agent_hint = "the intended Agent"
             raise SystemExit(
                 f"refusing portable repo sync into Agent install role {role!r}: {target}; "
                 f"build {agent_hint} and use repair-agent-install instead"
@@ -2182,23 +2201,23 @@ def agent_install_candidates(
         same_as_explicit = any(
             paths_refer_to_same_location(path, candidate) for _, candidate in matches
         )
-        current_has_explicit = bool(matches)
-        shared_by_other_agent = False
-        for other_agent in {
-            str(root.get("agent_id"))
-            for root in roots
-            if root.get("agent_id") and root.get("agent_id") != agent_id
-        }:
-            other_explicit = explicit_agent_install_paths(group, other_agent)
-            if agent_uses_legacy_role(group, other_agent, path, roots):
-                shared_by_other_agent = True
-                break
-            if current_has_explicit and any(
-                paths_refer_to_same_location(path, candidate)
-                for candidate in other_explicit
-            ):
-                shared_by_other_agent = True
-                break
+        other_explicit_owner = any(
+            isinstance(location, dict)
+            and location.get("path")
+            and not (location.get("kind") == "local" and location.get("agent_id") == agent_id)
+            and paths_refer_to_same_location(
+                path, Path(str(location["path"])).expanduser().absolute()
+            )
+            for location in group.get("locations", {}).values()
+        )
+        shared_by_other_agent = other_explicit_owner or any(
+            agent_uses_legacy_role(group, other_agent, path, roots)
+            for other_agent in {
+                str(root.get("agent_id"))
+                for root in roots
+                if root.get("agent_id") and root.get("agent_id") != agent_id
+            }
+        )
         if belongs and not same_as_explicit and not shared_by_other_agent:
             matches.append((f"local:{agent_id}", path))
     return matches
@@ -2548,6 +2567,12 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
     if getattr(args, "prune_retired", False):
         plan_retired_installs(state_dir, key, group, project, registry=registry, pending=target)
     validate_location_identity(registry, sync_id, target)
+    conflicting_ids = same_path_location_ids(group.get("locations", {}), target, location_id)
+    if conflicting_ids:
+        raise SystemExit(
+            f"target path is already registered as {conflicting_ids[0]!r}; "
+            "retire or retarget that location first"
+        )
     if path_is_within(target, relationship_project_root(args)) or path_is_within(relationship_project_root(args), target):
         raise SystemExit("Agent install must not overlap the portable project")
 
