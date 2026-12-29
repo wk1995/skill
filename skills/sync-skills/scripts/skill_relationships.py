@@ -68,20 +68,40 @@ def parse_assignment(value: str, label: str) -> tuple[str, Path]:
     return key, path.absolute()
 
 
-def path_is_within(child: Path, parent: Path) -> bool:
-    child_real = child.expanduser().resolve()
-    parent_real = parent.expanduser().resolve()
+def _nearest_existing_ancestor(path: Path) -> tuple[Path, tuple[str, ...]]:
+    current = path
+    tail: list[str] = []
+    while not current.exists() and current != current.parent:
+        tail.append(current.name)
+        current = current.parent
+    tail.reverse()
+    return current, tuple(tail)
+
+
+def _is_case_insensitive_mount(existing_path: Path) -> bool:
     try:
-        child_real.relative_to(parent_real)
-        return True
-    except ValueError:
-        pass
-    for candidate in child_real.parents:
+        base_dev = existing_path.stat().st_dev
+    except OSError:
+        return False
+    candidate = existing_path
+    while True:
         try:
-            if candidate.exists() and parent_real.exists() and os.path.samefile(candidate, parent_real):
-                return True
+            if candidate.stat().st_dev != base_dev:
+                break
         except OSError:
-            continue
+            break
+        swapped_name = candidate.name.swapcase()
+        if swapped_name and swapped_name != candidate.name:
+            swapped = candidate.with_name(swapped_name)
+            try:
+                if swapped.exists() and not swapped.is_symlink() and os.path.samefile(candidate, swapped):
+                    return True
+            except OSError:
+                pass
+            return False
+        if candidate == candidate.parent:
+            break
+        candidate = candidate.parent
     return False
 
 
@@ -91,9 +111,32 @@ def same_location(first: Path, second: Path) -> bool:
     if first_real == second_real:
         return True
     try:
-        return first_real.exists() and second_real.exists() and os.path.samefile(first_real, second_real)
+        if first_real.exists() and second_real.exists():
+            return os.path.samefile(first_real, second_real)
+        first_anc, first_tail = _nearest_existing_ancestor(first_real)
+        second_anc, second_tail = _nearest_existing_ancestor(second_real)
+        if not (first_anc.exists() and second_anc.exists() and os.path.samefile(first_anc, second_anc)):
+            return False
+        if first_tail == second_tail:
+            return True
+        if [part.casefold() for part in first_tail] == [part.casefold() for part in second_tail]:
+            return _is_case_insensitive_mount(first_anc)
     except OSError:
         return False
+    return False
+
+
+def path_is_within(child: Path, parent: Path) -> bool:
+    child_real = child.expanduser().resolve()
+    parent_real = parent.expanduser().resolve()
+    try:
+        child_real.relative_to(parent_real)
+        return True
+    except ValueError:
+        pass
+    if same_location(child_real, parent_real):
+        return True
+    return any(same_location(candidate, parent_real) for candidate in child_real.parents)
 
 
 def normalized_absolute(path: Path) -> str:

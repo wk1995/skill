@@ -35,6 +35,7 @@ from skill_relationships import (  # noqa: E402
     load_adapters,
     normalized_absolute,
     read_builds,
+    same_location as relationship_same_location,
 )
 from skill_provenance import git_source, ignored_input, input_digest, modes_match  # noqa: E402
 
@@ -195,15 +196,8 @@ def is_relative_to(child: Path, parent: Path) -> bool:
 
 
 def paths_refer_to_same_location(first: Path, second: Path) -> bool:
-    """Compare resolved paths by spelling and, when possible, filesystem identity."""
-    first_real = first.expanduser().resolve()
-    second_real = second.expanduser().resolve()
-    if first_real == second_real:
-        return True
-    try:
-        return first_real.exists() and second_real.exists() and os.path.samefile(first_real, second_real)
-    except OSError:
-        return False
+    """Compare resolved paths by spelling and filesystem identity, including missing targets."""
+    return relationship_same_location(first, second)
 
 
 def path_is_within(child: Path, parent: Path) -> bool:
@@ -1129,12 +1123,7 @@ def rollback_agent_install(args: argparse.Namespace, registry: dict[str, Any], k
     if path_is_within(target, project_root) or path_is_within(project_root, target):
         raise SystemExit("Agent install must not overlap the portable project")
     validate_location_identity(registry, group_id(key, group), target)
-    conflicting_ids = same_path_location_ids(group.get("locations", {}), target, location_id)
-    if conflicting_ids:
-        raise SystemExit(
-            f"target path is already registered as {conflicting_ids[0]!r}; "
-            "retire or retarget that location first"
-        )
+    validate_agent_location_slot(group, location_id, agent_id, target)
     if manifest.get("original_path") != normalized_absolute(target):
         raise SystemExit("snapshot original_path does not match the registered install")
     source = snapshot_dir / f"local-{agent_id}"
@@ -2137,6 +2126,42 @@ def adapter_roots_for_project(args: argparse.Namespace) -> tuple[list[dict[str, 
     return adapters, roots
 
 
+def validate_agent_location_slot(
+    group: dict[str, Any],
+    location_id: str,
+    agent_id: str,
+    target: Path,
+) -> None:
+    """Ensure neither location_id nor target path is owned by another record."""
+    locations = group.get("locations", {})
+    if not isinstance(locations, dict):
+        raise SystemExit("malformed locations registry; refusing mutation")
+    recorded = locations.get(location_id)
+    if recorded is not None:
+        recorded_path = (
+            Path(str(recorded["path"])).expanduser().absolute()
+            if isinstance(recorded, dict) and recorded.get("path")
+            else None
+        )
+        if (
+            not isinstance(recorded, dict)
+            or recorded.get("kind") != "local"
+            or recorded.get("agent_id") != agent_id
+            or recorded_path is None
+            or not paths_refer_to_same_location(target, recorded_path)
+        ):
+            raise SystemExit(
+                f"location ID {location_id!r} is already registered to a different target or Agent; "
+                "resolve it with link-location first"
+            )
+    conflicting_ids = same_path_location_ids(locations, target, location_id)
+    if conflicting_ids:
+        raise SystemExit(
+            f"target path is already registered as {conflicting_ids[0]!r}; "
+            "retire or retarget that location first"
+        )
+
+
 def refuse_portable_sync_to_agent_install(
     args: argparse.Namespace,
     group: dict[str, Any],
@@ -2146,33 +2171,39 @@ def refuse_portable_sync_to_agent_install(
     if source_role != "repo":
         return
     _, roots = adapter_roots_for_project(args)
-    explicit_local_owners: list[tuple[Path, str]] = [
-        (Path(str(location["path"])).expanduser().absolute(), str(location["agent_id"]))
+    explicit_local_entries: list[tuple[Path, str | None]] = [
+        (
+            Path(str(location["path"])).expanduser().absolute(),
+            str(location["agent_id"]).strip() if isinstance(location.get("agent_id"), str) and location["agent_id"].strip() else None,
+        )
         for location in group.get("locations", {}).values()
         if isinstance(location, dict)
         and location.get("kind") == "local"
         and location.get("path")
-        and location.get("agent_id")
     ]
     for role, info in current.items():
         if role == source_role:
             continue
         target = Path(str(info["path"])).expanduser().resolve()
-        registered_owners = sorted({
+        matching_entries = [
             owner
-            for owner_path, owner in explicit_local_owners
+            for owner_path, owner in explicit_local_entries
             if paths_refer_to_same_location(target, owner_path)
-        })
+        ]
+        is_explicit_local = bool(matching_entries)
+        registered_owners = sorted({owner for owner in matching_entries if owner})
         matching_agents = sorted({
             root["agent_id"]
             for root in roots
             if path_is_within(target, Path(root["path"]))
         })
-        if registered_owners or matching_agents:
+        if is_explicit_local or matching_agents:
             if len(registered_owners) == 1:
                 agent_hint = registered_owners[0]
             elif len(matching_agents) == 1:
                 agent_hint = matching_agents[0]
+            elif is_explicit_local and not matching_agents:
+                agent_hint = "the registered Agent"
             else:
                 agent_hint = "the intended Agent"
             raise SystemExit(
@@ -2567,12 +2598,7 @@ def command_repair_agent_install(args: argparse.Namespace) -> int:
     if getattr(args, "prune_retired", False):
         plan_retired_installs(state_dir, key, group, project, registry=registry, pending=target)
     validate_location_identity(registry, sync_id, target)
-    conflicting_ids = same_path_location_ids(group.get("locations", {}), target, location_id)
-    if conflicting_ids:
-        raise SystemExit(
-            f"target path is already registered as {conflicting_ids[0]!r}; "
-            "retire or retarget that location first"
-        )
+    validate_agent_location_slot(group, location_id, args.agent, target)
     if path_is_within(target, relationship_project_root(args)) or path_is_within(relationship_project_root(args), target):
         raise SystemExit("Agent install must not overlap the portable project")
 
