@@ -926,8 +926,9 @@ class ReviewRegressions(unittest.TestCase):
     def test_installed_skill_can_generate_report(self):
         # Real adapters and real portable Skill, then execute outside the checkout
         # using only the standard library (-S) and no optional executables.
-        for agent, relative in (("codex", "skills/sync-skills"), ("dsh", "sync-skills"),
-                                ("opencode", "sync-skills"), ("workbuddy", "sync-skills")):
+        for agent, relative in (("antigravity", "sync-skills"), ("codex", "skills/sync-skills"),
+                                ("dsh", "sync-skills"), ("opencode", "sync-skills"),
+                                ("workbuddy", "sync-skills")):
             output = self.root / f"distribution-{agent}"
             built = subprocess.run([sys.executable, str(ROOT / "scripts/agent_build.py"), agent,
                                     "--skill", "sync-skills", "--output", str(output)], capture_output=True, text=True)
@@ -1054,10 +1055,43 @@ class ReviewRegressions(unittest.TestCase):
         self.assertNotIn(str(self.root / "home/.workbuddy-ai/skills"), opencode_paths)
         self.assertNotIn(str(self.root / "home/.dsh/skills"), opencode_paths)
         self.assertNotIn(str(self.root / "home/.codex/skills"), opencode_paths)
+        antigravity = next(a for a in adapters if a["id"] == "antigravity")
+        antigravity_paths = {r.get("path") for r in antigravity["local_skill_roots"]}
+        self.assertEqual(antigravity_paths, {
+            str(self.root / "home/.gemini/config/skills"),
+            str(self.root / "home/.agents/skills"),
+        })
+        for other_paths in (paths, wb_paths, wb_ai_paths, dsh_paths, opencode_paths):
+            self.assertNotIn(str(self.root / "home/.gemini/config/skills"), other_paths)
+        for excluded_path in (
+            "home/.workbuddy/skills",
+            "home/.workbuddy-ai/skills",
+            "home/.dsh/skills",
+            "home/.codex/skills",
+            "home/.config/opencode/skills",
+            "home/.claude/skills",
+            "home/.gemini/antigravity-cli/skills",
+            "home/.gemini/skills",
+            "home/.gemini/antigravity/skills",
+        ):
+            self.assertNotIn(str(self.root / excluded_path), antigravity_paths)
         shared_legacy = [r for r in rel.deduplicate_roots(adapters)
                          if r.get("path") == str(self.root / "home/.agents/skills")]
         self.assertEqual(len(shared_legacy), 1)
-        self.assertEqual(shared_legacy[0]["agent_ids"], ["codex", "dsh", "opencode", "workbuddy"])
+        self.assertEqual(shared_legacy[0]["agent_ids"], ["antigravity", "codex", "dsh", "opencode", "workbuddy"])
+        antigravity_native = [r for r in rel.deduplicate_roots(adapters)
+                              if r.get("path") == str(self.root / "home/.gemini/config/skills")]
+        self.assertEqual(len(antigravity_native), 1)
+        self.assertEqual(antigravity_native[0]["agent_ids"], ["antigravity"])
+        preferences = rel.agent_root_preferences(adapters)
+        self.assertEqual(
+            [r.get("path") for r in preferences["antigravity"]["native"]],
+            [str(self.root / "home/.gemini/config/skills")],
+        )
+        self.assertEqual(
+            [r.get("path") for r in preferences["antigravity"]["compatibility"]],
+            [str(self.root / "home/.agents/skills")],
+        )
         claude_compat = [r for r in rel.deduplicate_roots(adapters)
                          if r.get("path") == str(self.root / "home/.claude/skills")]
         self.assertEqual(len(claude_compat), 1)
@@ -1066,6 +1100,8 @@ class ReviewRegressions(unittest.TestCase):
         self.assertTrue(all(not name.startswith("env:WORKBUDDY_CONFIG_DIR") for name in env_names))
         dsh_env_names = {root["resolver"] for root in dsh["local_skill_roots"]}
         self.assertTrue(all(not name.startswith("env:DSH_") for name in dsh_env_names))
+        antigravity_env_names = {root["resolver"] for root in antigravity["local_skill_roots"]}
+        self.assertTrue(all(not name.startswith("env:") for name in antigravity_env_names))
         opencode_resolvers = {root.get("path"): root["resolver"] for root in opencode["local_skill_roots"]}
         self.assertEqual(
             opencode_resolvers[str(self.root / "home/.config/opencode/skills")],
@@ -1168,6 +1204,76 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(result["status"], "reinstalled")
         self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
         self.assertFalse((install / "LOCAL.txt").exists())
+
+    def test_antigravity_native_root_init_repair_and_undeclared_root_rejection(self):
+        home = self.root / "home"
+        native_root = home / ".gemini/config/skills"
+        native_root.mkdir(parents=True)
+        platform = self.project / "platforms/antigravity"
+        shutil.copytree(ROOT / "platforms/antigravity", platform)
+        builder.build("antigravity", [], None, False)
+        built = self.project / "dist/antigravity/alpha"
+        built_text = (built / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("## Antigravity Build Adaptation", built_text)
+        self.assertIn("/alpha", built_text)
+
+        # Undeclared CLI-only root must be rejected by link-location before persisting state.
+        cli_only_target = home / ".gemini/antigravity-cli/skills/alpha"
+        before_registry = (self.state / "registry.json").read_bytes()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            with self.assertRaisesRegex(SystemExit, "outside the antigravity adapter roots"):
+                self.run_cli(
+                    "link-location", "alpha",
+                    "--location-id", "local:antigravity", "--kind", "local",
+                    "--agent-id", "antigravity", "--path", str(cli_only_target),
+                )
+        self.assertEqual((self.state / "registry.json").read_bytes(), before_registry)
+        self.assertFalse(cli_only_target.exists())
+
+        # Unregistered antigravity install auto-initializes into its single native root.
+        install = native_root / "alpha"
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            code, init_result = self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
+        self.assertEqual(code, 0, init_result)
+        self.assertEqual(init_result["status"], "reinstalled")
+        self.assertEqual(Path(init_result["target_path"]), install)
+        self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
+        self.assertEqual(rel.execution_modes(install), rel.execution_modes(built))
+        saved_registry = json.loads((self.state / "registry.json").read_text(encoding="utf-8"))
+        registered = saved_registry["groups"]["alpha"]["locations"]["local:antigravity"]
+        self.assertEqual(registered["agent_id"], "antigravity")
+        self.assertEqual(Path(registered["path"]), install)
+
+        # Second invocation is idempotent without writing snapshots.
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            code, second_result = self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
+        self.assertEqual(code, 0, second_result)
+        self.assertEqual(second_result["status"], "already-current")
+        self.assertFalse(self.snapshot_names())
+
+        # Local modification is rejected without --discard-local-changes, then repaired cleanly.
+        (install / "LOCAL.txt").write_text("preserve", encoding="utf-8")
+        before_registry = (self.state / "registry.json").read_bytes()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            with self.assertRaisesRegex(SystemExit, "--discard-local-changes"):
+                self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
+        self.assertEqual((self.state / "registry.json").read_bytes(), before_registry)
+        self.assertEqual((install / "LOCAL.txt").read_text(encoding="utf-8"), "preserve")
+        self.assertFalse(self.snapshot_names())
+
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            code, repaired = self.run_cli(
+                "repair-agent-install", "alpha", "--agent", "antigravity", "--discard-local-changes"
+            )
+        self.assertEqual(code, 0, repaired)
+        self.assertEqual(repaired["status"], "reinstalled")
+        self.assertEqual(rel.digest_tree(install), rel.digest_tree(built))
+        self.assertFalse((install / "LOCAL.txt").exists())
+
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            code, after_repair = self.run_cli("repair-agent-install", "alpha", "--agent", "antigravity")
+        self.assertEqual(code, 0, after_repair)
+        self.assertEqual(after_repair["status"], "already-current")
 
     def test_native_repair_refuses_conflicting_owners_before_any_change(self):
         group = self.registry["groups"]["alpha"]

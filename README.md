@@ -6,7 +6,7 @@ Personal Skills is a monorepo for managing personal Agent Skills. Each Skill own
 
 ## Current State
 
-- Done: repository purpose, portable Skill conventions, declarative Codex, WorkBuddy, WorkBuddy AI, DeepSeek Harness, and OpenCode adapters, deterministic Agent builds, and PR validation.
+- Done: repository purpose, portable Skill conventions, declarative Antigravity, Codex, WorkBuddy, WorkBuddy AI, DeepSeek Harness, and OpenCode adapters, deterministic Agent builds, and PR validation.
 - Planned: shared management packages, CLI, MCP server, installation, registry publishing, and release automation.
 - Available now: the Python catalog validator and Agent builder shown below. The project-level `skills ...` CLI commands remain planned interfaces.
 
@@ -48,6 +48,9 @@ skill/
 |       |-- assets/               # Optional: templates and static assets
 |       `-- tests/                # Optional: behavior, script, and extension tests
 |-- platforms/
+|   |-- antigravity/
+|   |   |-- adapter.json
+|   |   `-- SKILL.append.md
 |   |-- codex/
 |   |   |-- adapter.json          # Adapter and artifact versions, output layout
 |   |   |-- SKILL.append.md       # Codex-wide generated instructions
@@ -275,6 +278,7 @@ Adapters are available now through the generic builder:
 ```bash
 python3 scripts/agent_build.py --list
 python3 scripts/agent_build.py --check
+python3 scripts/agent_build.py antigravity
 python3 scripts/agent_build.py codex
 python3 scripts/agent_build.py dsh
 python3 scripts/agent_build.py opencode

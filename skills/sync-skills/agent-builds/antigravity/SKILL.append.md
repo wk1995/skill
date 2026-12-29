@@ -1,0 +1,3 @@
+## Antigravity Sync Adaptation
+
+For an Antigravity `local` role, resolve the Skill directory from an Antigravity personal Skill root, preferring the native `~/.gemini/config/skills` root (shared by Antigravity App, CLI, and IDE) over the cross-tool compatibility root `~/.agents/skills`. Synchronize the materialized Antigravity build, and do not copy Codex-only metadata or another Agent's artifact. Prefer the native root; use shared `~/.agents/skills` only when intentionally sharing one install with Codex, DeepSeek Harness, OpenCode, and WorkBuddy, because that physical path is attributed to all of them.
