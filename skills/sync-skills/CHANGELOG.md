@@ -6,6 +6,12 @@ version, date, and a change summary.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-29
+
+- Change-Type: fix
+- Summary: Prevent an unregistered Agent from inheriting a legacy `roles.local` path that is already explicitly owned in `group.locations`, validate both physical-path ownership (including missing targets under case-only parent aliases) and `location_id` slot ownership before `repair-agent-install` or `rollback` writes, and make portable-sync refusal preserve fail-closed protection for all local records while preferring a unique explicitly registered owner over alphabetical Agent sorting.
+- Compatibility: Compatible bug fix preserving the documented one-owner-per-path invariant, native-root auto-initialization, legacy `roles.local` migration after an explicit owner moves away, and existing registry/report schemas.
+
 ## [0.8.0] - 2026-12-18
 
 - Change-Type: feature

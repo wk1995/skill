@@ -1,6 +1,6 @@
 # Agent Build Architecture
 
-This document defines how portable Skill sources are adapted for Codex, WorkBuddy, WorkBuddy AI, DeepSeek Harness, OpenCode, and future Agent runtimes without spreading platform rules across every Skill.
+This document defines how portable Skill sources are adapted for Antigravity, Codex, WorkBuddy, WorkBuddy AI, DeepSeek Harness, OpenCode, and future Agent runtimes without spreading platform rules across every Skill.
 
 ## Responsibility Boundaries
 
@@ -51,6 +51,7 @@ Run:
 ```bash
 python3 scripts/agent_build.py --list
 python3 scripts/agent_build.py --check
+python3 scripts/agent_build.py antigravity --skill sync-skills
 python3 scripts/agent_build.py codex
 python3 scripts/agent_build.py dsh --skill sync-skills
 python3 scripts/agent_build.py opencode --skill sync-skills
@@ -94,6 +95,11 @@ Adding Agent support, moving UI metadata into an adapter override, or changing o
 ## Current Outputs
 
 ```text
+dist/antigravity/
+  .agent-build.json
+  <skill>/
+    SKILL.md
+
 dist/codex/
   .codex-plugin/plugin.json
   .agent-build.json
@@ -176,7 +182,11 @@ As checked on 2026-10-19 against the `@deepseek-ai/dsh-skill-filesystem` provide
 
 ### OpenCode local roots (adapter 1.0.0)
 
-As checked on 2026-10-19 against the [OpenCode V2 Skills documentation](https://opencode.ai/v2/docs/skills) and the installed OpenCode V2 runtime on 2026-12-15, OpenCode discovers Skills globally from `~/.config/opencode/skills` (or `$XDG_CONFIG_HOME/opencode/skills` when `XDG_CONFIG_HOME` is set) plus the global compatibility roots `~/.claude/skills` and `~/.agents/skills`, and per project from `.opencode/skills`, `.claude/skills`, and `.agents/skills` searched from the current directory to the filesystem root; every source accepts a `<name>/SKILL.md` directory bundle and a flat `<name>.md` file. Adapter 1.0.0 inventories the three global roots for machine-local relationship reporting as directory bundles, which is the shape this builder emits; the native root resolves from `XDG_CONFIG_HOME` with `~/.config` as its default. Flat Markdown copies are not represented by the directory-bundle relationship inventory; nested grouping directories and project sources are not part of the default inventory and can be added through the report's explicit project or external arguments (or `--local-root`). OpenCode ranks the native global root above both compatibility roots and loads the later source when duplicate Skill IDs exist; `~/.agents/skills` is shared with Codex, DeepSeek Harness, and WorkBuddy and retains all of those Agent IDs, while `~/.claude/skills` is claimed by this adapter alone because it is a documented OpenCode global source and no other adapter here declares it. A directory added through the `skills` array in `opencode.json`, an HTTP skill catalog, MCP-provided or Console-shared Skills, a system configuration directory, or a config directory replaced through `OPENCODE_CONFIG_DIR` is not auto-inventoried; add it to the report as an explicit project or external location (or with `--local-root`). Local-install registration and `repair-agent-install` accept only the adapter-declared roots; prefer the native root so compatibility roots do not collide with another Agent. The adapter writes a plain Skill collection (`skills_path: "."`) because each generated Skill installs directly under a discovered global root, where OpenCode derives the Skill ID from the directory name.
+As checked on 2026-10-19 against the [OpenCode V2 Skills documentation](https://opencode.ai/v2/docs/skills) and the installed OpenCode V2 runtime on 2026-12-15, OpenCode discovers Skills globally from `~/.config/opencode/skills` (or `$XDG_CONFIG_HOME/opencode/skills` when `XDG_CONFIG_HOME` is set) plus the global compatibility roots `~/.claude/skills` and `~/.agents/skills`, and per project from `.opencode/skills`, `.claude/skills`, and `.agents/skills` searched from the current directory to the filesystem root; every source accepts a `<name>/SKILL.md` directory bundle and a flat `<name>.md` file. Adapter 1.0.0 inventories the three global roots for machine-local relationship reporting as directory bundles, which is the shape this builder emits; the native root resolves from `XDG_CONFIG_HOME` with `~/.config` as its default. Flat Markdown copies are not represented by the directory-bundle relationship inventory; nested grouping directories and project sources are not part of the default inventory and can be added through the report's explicit project or external arguments (or `--local-root`). OpenCode ranks the native global root above both compatibility roots and loads the later source when duplicate Skill IDs exist; `~/.agents/skills` is shared with Antigravity, Codex, DeepSeek Harness, and WorkBuddy and retains all of those Agent IDs, while `~/.claude/skills` is claimed by this adapter alone because it is a documented OpenCode global source and no other adapter here declares it. A directory added through the `skills` array in `opencode.json`, an HTTP skill catalog, MCP-provided or Console-shared Skills, a system configuration directory, or a config directory replaced through `OPENCODE_CONFIG_DIR` is not auto-inventoried; add it to the report as an explicit project or external location (or with `--local-root`). Local-install registration and `repair-agent-install` accept only the adapter-declared roots; prefer the native root so compatibility roots do not collide with another Agent. The adapter writes a plain Skill collection (`skills_path: "."`) because each generated Skill installs directly under a discovered global root, where OpenCode derives the Skill ID from the directory name.
+
+### Antigravity local roots (adapter 1.0.0)
+
+As checked on 2026-12-29 against the [Google Antigravity Skills documentation](https://antigravity.google/docs/skills) and [Customization discovery documentation](https://antigravity.google/docs/customization-discovery) alongside local Antigravity App (`2.43.1`) and Antigravity CLI (`1.6.5`), Antigravity discovers personal Skills shared across Antigravity App, CLI, and IDE one level deep under `~/.gemini/config/skills/<skill-folder>/SKILL.md`, plus the cross-tool root `~/.agents/skills/<skill-folder>/SKILL.md` at lower priority on name conflicts. Adapter 1.0.0 inventories both default personal roots for machine-local relationship reporting as directory bundles, which is the shape this builder emits; `~/.gemini/config/skills` is the single native root for automatic initialization, while `~/.agents/skills` is shared with Codex, DeepSeek Harness, OpenCode, and WorkBuddy and retains all of those Agent IDs. Workspace folders (`.agents/skills/` and legacy `.agent/skills/`, `_agents/skills/`, `_agent/skills/` up to the repository root), Antigravity CLI-only personal roots (`~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/`, which are not read by the Antigravity App and override `~/.gemini/config/skills/` in the CLI), the legacy standalone IDE root (`~/.gemini/antigravity/skills/`), plugin-bundled Skills (`~/.gemini/config/plugins/<plugin-folder>/skills/`, namespaced `<plugin>:<skill>`), manifest-referenced paths (`skills.json`), and repository `personal_customization_dir` folders are not auto-inventoried; add them through explicit relationship-report arguments (project, external, or `--local-root`). Local-install registration and `repair-agent-install` accept only the adapter-declared roots; prefer the native root `~/.gemini/config/skills` so compatibility roots do not collide with another Agent. The adapter writes a plain Skill collection (`skills_path: "."`) because each generated Skill installs directly under a discovered personal root and exposes `/<skill-name>` without plugin namespacing.
 
 ## Development Origin And Install Freshness
 

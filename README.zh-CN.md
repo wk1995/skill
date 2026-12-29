@@ -6,7 +6,7 @@ Personal Skills 是一个用于集中管理个人 Agent Skills 的 monorepo。�
 
 ## 当前状态
 
-- 已完成：仓库定位、通用 Skill 约定、声明式 Codex / WorkBuddy / WorkBuddy AI / DeepSeek Harness / OpenCode 适配器、确定性 Agent 构建和 PR 校验。
+- 已完成：仓库定位、通用 Skill 约定、声明式 Antigravity / Codex / WorkBuddy / WorkBuddy AI / DeepSeek Harness / OpenCode 适配器、确定性 Agent 构建和 PR 校验。
 - 规划中：共享管理包、CLI、MCP Server、安装、registry 发布和自动化发布流程。
 - 现在可用：下文列出的 Python 目录校验器和 Agent 构建器。项目级 `skills ...` CLI 命令仍为规划接口。
 
@@ -48,6 +48,9 @@ skill/
 |       |-- assets/               # 可选：模板与静态资产
 |       `-- tests/                # 可选：行为、脚本和扩展测试
 |-- platforms/
+|   |-- antigravity/
+|   |   |-- adapter.json
+|   |   `-- SKILL.append.md
 |   |-- codex/
 |   |   |-- adapter.json          # 适配器/产物版本与输出布局
 |   |   |-- SKILL.append.md       # Codex 通用生成说明
@@ -219,6 +222,7 @@ MCP Server 与 CLI 共享 `packages/core`，计划提供：
 ```bash
 python3 scripts/agent_build.py --list
 python3 scripts/agent_build.py --check
+python3 scripts/agent_build.py antigravity
 python3 scripts/agent_build.py codex
 python3 scripts/agent_build.py dsh
 python3 scripts/agent_build.py opencode
